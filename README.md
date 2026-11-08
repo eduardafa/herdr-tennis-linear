@@ -2,7 +2,7 @@
 
 The [Tennis](https://github.com/eduardafa/herdr-tennis) layout for the [Herdr app](https://herdr.dev), with your Linear issues beside it: see which issue each agent is playing, change issues without leaving Herdr, and serve one to a new agent in a fresh worktree.
 
-![Tennis + Linear](preview.png?v=1)
+![Tennis + Linear](preview.png?v=2)
 
 ## Install
 
@@ -38,6 +38,8 @@ To start agents on issues from a fresh worktree, list your repos in `~/.config/h
 - Pick a court with the Hard (NY or MEL), Grass, Clay and Indoor buttons on the scoreboard, or a tennis theme in Settings. After installing, restart Herdr once so it loads the Melbourne theme.
 - Each player wears its space's color, except on grass, where everyone wears white.
 - Click a player, or an agent in the left panel, to jump to that agent.
+- Hover over a player to see its model, program, what it's doing, its branch and when it started.
+- Agents in Rally and Challenge show how long they've been in that status in the left panel.
 - Your name and a settings button sit under the Spaces list.
 - The left panel groups your agents into Rally (working), Challenge (needs you), Ready and Point (finished). Each space below shows the same marker for its busiest agent.
 - Click a section header, the Spaces header or a repo's arrow to fold it.

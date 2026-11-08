@@ -1,4 +1,4 @@
-// Derived from the `spaces` mod shipped with Herdr (Apache-2.0, https://github.com/herdrdev/herdr-app). Modified: with props role "agents", it shows agents grouped by status (Rally, Challenge, Ready, Point) instead of the spaces; the Spaces header and each repo's worktrees fold; each space shows its most urgent agent's status marker; with props role "you", it shows the user's name and a settings button.
+// Derived from the `spaces` mod shipped with Herdr (Apache-2.0, https://github.com/herdrdev/herdr-app). Modified: with props role "agents", it shows agents grouped by status (Rally, Challenge, Ready, Point) instead of the spaces; the Spaces header and each repo's worktrees fold; each space shows its most urgent agent's status marker; with props role "you", it shows the user's name and a settings button; Rally and Challenge agents show how long they have been in that status.
 // Workspace spaces: stable colored avatars, worktrees under their checkout,
 // grouped by machine when more than one is known. After a space's name, the repo
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
@@ -38,6 +38,7 @@ const FALLBACK = 60000;
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 
 const BALL = "#dfff4f";
+const tennisBall = (size) => image("mods/tennis/players/ball.svg").size(size);
 const GROUPS = [
   { key: "rally", label: "Rally", statuses: ["working"], color: "working" },
   { key: "challenge", label: "Challenge", statuses: ["blocked"], color: "blocked" },
@@ -47,6 +48,9 @@ const GROUPS = [
 const SPACES_BLOCK = "tennis-spaces";
 const SPACE_URGENCY = ["blocked", "done", "working", "idle", "unknown"];
 const FOLDED_SPACES_H = 31;
+const TIMED = new Set(["working", "blocked"]);
+const minutes = (ms) => (ms < 60000 ? "<1m" : ms < 3600000 ? `${Math.floor(ms / 60000)}m`
+  : `${Math.floor(ms / 3600000)}h ${Math.floor((ms % 3600000) / 60000)}m`);
 const tint = (color, alpha, fallback) => (/^#[0-9a-f]{6}$/i.test(color ?? "") ? color + alpha : fallback);
 
 // A space speaks up only when something in it needs you.
@@ -94,6 +98,21 @@ export default class Spaces extends View {
     this.foldedRepos = new Set(JSON.parse(localStorage.getItem("tennis.worktrees.folded") ?? "[]"));
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
+    this.statusSince = {};
+    if (props()?.role === "agents") {
+      cx.spawn(async (cx) => {
+        for (;;) {
+          for (const a of agents().filter((x) => TIMED.has(x.status))) {
+            try {
+              const term = JSON.parse((await hc(["get", a.address, "--json"])).stdout);
+              this.statusSince[a.address] = { status: term.status?.state ?? a.status, at: term.status_ms };
+            } catch {}
+          }
+          cx.notify();
+          await cx.sleep(15000);
+        }
+      });
+    }
     // `git status` walks the whole tree, on another machine a process there:
     // only when its answer could have changed (see `due`).
     cx.timer.every(250, (cx) => this.checkNew(cx));
@@ -465,7 +484,7 @@ export default class Spaces extends View {
     if (group.key === "rally") {
       return div().relative().w(size + 18).h(size + 4).flex_none()
         .child(div().absolute().left((size + 18) / 2 - 1).top(0).w(2).h(size + 4).bg(t.dim))
-        .child(div().id(`group-mark-${group.key}-${n}`).absolute().top(2).size(size).rounded(size / 2).bg(BALL)
+        .child(div().id(`group-mark-${group.key}-${n}`).absolute().top(2).size(size).child(tennisBall(size))
           .when(n >= 0, (ball) => ball.loop("left", { from: 0, to: 18, period: 1200 })));
     }
     if (group.key === "challenge") {
@@ -477,12 +496,12 @@ export default class Spaces extends View {
     if (group.key === "point") {
       return div().size(size + 2).flex_none().rounded((size + 2) / 2).border(2).border_color(color);
     }
-    return div().size(size).flex_none().rounded(size / 2).bg(BALL).opacity(0.55);
+    return div().size(size).flex_none().opacity(0.55).child(tennisBall(size));
   }
 
   agentMark(group, a, n, t) {
     if (group.key === "rally") {
-      return div().id(`agent-mark-${a.address}`).relative().size(8).rounded(4).bg(BALL)
+      return div().id(`agent-mark-${a.address}`).relative().size(8).child(tennisBall(8))
         .loop("top", { from: 1, to: -3, period: 520 + (n % 4) * 60 });
     }
     if (group.key === "challenge") {
@@ -519,6 +538,9 @@ export default class Spaces extends View {
         .child(h_flex().size(14).flex_none().items_center().justify_center().child(this.agentMark(group, a, n, t)))
         .when(!collapsed, (el) => el
           .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(a.space_name))
+          .when(TIMED.has(a.status) && this.statusSince[a.address]?.status === a.status && Boolean(this.statusSince[a.address]?.at), (row) => row
+            .child(div().flex_none().text_size(11).font_weight(700).text_color(a.status === "blocked" ? t.blocked : t.dim)
+              .child(minutes(Date.now() - this.statusSince[a.address].at))))
           .when(Boolean(a.program?.icon), (row) => row.child(a.program.tint
             ? svg(a.program.icon).size(13).flex_none().text_color(a.program.color ?? t.dim)
             : image(a.program.icon).size(13).flex_none())));
@@ -533,7 +555,7 @@ export default class Spaces extends View {
   }
 
   statusMark(status, key, t) {
-    if (status === "working") return div().id(`space-mark-${key}`).relative().size(8).rounded(4).bg(BALL).loop("top", { from: 2, to: -2, period: 560 });
+    if (status === "working") return div().id(`space-mark-${key}`).relative().size(8).child(tennisBall(8)).loop("top", { from: 2, to: -2, period: 560 });
     if (status === "blocked") return div().id(`space-mark-${key}`).size(8).rounded(4).bg(t.blocked).loop("opacity", { from: 0.35, to: 1, period: 700 });
     if (status === "done") return div().size(8).rounded(4).border(2).border_color(t.done);
     return div().size(7).rounded(4).bg(t.idle);
