@@ -44,138 +44,167 @@
       }
     },
     {
-      "id": "tennis-play",
-      "type": "row",
-      "divider": {
-        "width": 1,
-        "color": "border"
+      "id": "tennis-views",
+      "type": "stack",
+      "active": "tennis-play",
+      "header": {
+        "content": {
+          "mod": "post-its",
+          "props": {
+            "role": "switch",
+            "stack": "tennis-views",
+            "terminals": "tennis-play",
+            "notes": "tennis-post-its"
+          }
+        },
+        "height": 40,
+        "position": "top",
+        "reveal": "always"
       },
       "children": [
         {
-          "id": "sidebar",
-          "type": "column",
-          "size": {
-            "px": 240
-          },
-          "min": 40,
-          "max": 420,
+          "id": "tennis-play",
+          "type": "row",
           "divider": {
             "width": 1,
             "color": "border"
           },
           "children": [
             {
-              "id": "tennis-agent-groups",
-              "type": "block",
+              "id": "sidebar",
+              "type": "column",
               "size": {
-                "weight": 1
+                "px": 240
               },
-              "min": 120,
-              "content": {
-                "mod": "tennis-spaces",
-                "props": {
-                  "role": "agents"
-                }
-              }
-            },
-            {
-              "id": "tennis-spaces",
-              "type": "block",
-              "size": {
-                "weight": 1
+              "min": 40,
+              "max": 420,
+              "divider": {
+                "width": 1,
+                "color": "border"
               },
-              "min": 31,
-              "content": {
-                "mod": "tennis-spaces"
-              }
-            },
-            {
-              "id": "tennis-you",
-              "type": "block",
-              "size": {
-                "px": 44
-              },
-              "min": 44,
-              "max": 44,
-              "content": {
-                "mod": "tennis-spaces",
-                "props": {
-                  "role": "you"
-                }
-              }
-            }
-          ]
-        },
-        {
-          "id": "tennis-work",
-          "type": "column",
-          "children": [
-            {
-              "id": "tennis-tabs",
-              "type": "block",
-              "size": {
-                "px": 30
-              },
-              "content": {
-                "mod": "tabs"
-              }
-            },
-            {
-              "id": "tennis-main",
-              "type": "block",
-              "padding": [
-                8,
-                8
-              ],
-              "background": "canvas",
-              "content": {
-                "tab": "active",
-                "pane": {
-                  "gap": 8,
-                  "radius": 6,
-                  "lone": true,
-                  "background": "background",
-                  "border": {
-                    "width": 2,
-                    "color": "border"
+              "children": [
+                {
+                  "id": "tennis-agent-groups",
+                  "type": "block",
+                  "size": {
+                    "weight": 1
                   },
-                  "focus": {
-                    "width": 2,
-                    "color": "accent"
+                  "min": 120,
+                  "content": {
+                    "mod": "tennis-spaces",
+                    "props": {
+                      "role": "agents"
+                    }
+                  }
+                },
+                {
+                  "id": "tennis-spaces",
+                  "type": "block",
+                  "size": {
+                    "weight": 1
                   },
-                  "header": {
-                    "content": {
-                      "mod": "tennis",
-                      "props": {
-                        "role": "pane"
-                      }
-                    },
-                    "height": 26,
-                    "position": "top",
-                    "reveal": "always"
+                  "min": 31,
+                  "content": {
+                    "mod": "tennis-spaces"
+                  }
+                },
+                {
+                  "id": "tennis-you",
+                  "type": "block",
+                  "size": {
+                    "px": 44
+                  },
+                  "min": 44,
+                  "max": 44,
+                  "content": {
+                    "mod": "tennis-spaces",
+                    "props": {
+                      "role": "you"
+                    }
                   }
                 }
-              }
+              ]
+            },
+            {
+              "id": "tennis-work",
+              "type": "column",
+              "children": [
+                {
+                  "id": "tennis-tabs",
+                  "type": "block",
+                  "size": {
+                    "px": 30
+                  },
+                  "content": {
+                    "mod": "tabs"
+                  }
+                },
+                {
+                  "id": "tennis-main",
+                  "type": "block",
+                  "padding": [
+                    8,
+                    8
+                  ],
+                  "background": "canvas",
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "gap": 8,
+                      "radius": 6,
+                      "lone": true,
+                      "background": "background",
+                      "border": {
+                        "width": 2,
+                        "color": "border"
+                      },
+                      "focus": {
+                        "width": 2,
+                        "color": "accent"
+                      },
+                      "header": {
+                        "content": {
+                          "mod": "tennis",
+                          "props": {
+                            "role": "pane"
+                          }
+                        },
+                        "height": 26,
+                        "position": "top",
+                        "reveal": "always"
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "id": "tennis-linear",
+              "type": "column",
+              "size": {
+                "px": 300
+              },
+              "min": 36,
+              "max": 520,
+              "children": [
+                {
+                  "id": "tennis-linear-panel",
+                  "type": "block",
+                  "content": {
+                    "mod": "linear-court"
+                  }
+                }
+              ]
             }
           ]
         },
         {
-          "id": "tennis-linear",
-          "type": "column",
-          "size": {
-            "px": 300
-          },
-          "min": 36,
-          "max": 520,
-          "children": [
-            {
-              "id": "tennis-linear-panel",
-              "type": "block",
-              "content": {
-                "mod": "linear-court"
-              }
-            }
-          ]
+          "id": "tennis-post-its",
+          "type": "block",
+          "background": "background",
+          "content": {
+            "mod": "post-its"
+          }
         }
       ]
     }

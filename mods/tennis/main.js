@@ -1,6 +1,21 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, spaces, panes, props, run, settings, shared, theme, setAgentOrder, hc, exec, home, readTextFile, openOverlay } from "herdr";
+import { agents, spaces, panes, props, run, settings, shared, theme, setAgentOrder, hc, exec, home, readTextFile, openOverlay, layout } from "herdr";
+
+function showTerminals() {
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return null;
+    const target = node.type === "stack" ? node.header?.content?.props?.terminals : null;
+    if (target) return { stack: node.id, child: target };
+    for (const child of node.children ?? []) {
+      const hit = walk(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const view = walk(layout());
+  if (view) run("layout.select", view);
+}
 const agentName = (a) => spaces().find((s) => s.id === a.space)?.tabs?.find((c) => c.id === a.tab)?.named ? a.tab_name : a.space_name;
 const agentMenu = (a) => openOverlay({ mod: "agent-menu", kind: "popup", width: 200, height: 250, props: { terminal: a.address } });
 
@@ -313,7 +328,7 @@ export default class Tennis extends View {
       const pulsing = a.status === "working" || a.status === "blocked";
       parts.push(v_flex().id(`bench-${a.address}`).absolute().left(sx).top(ry).w(SEAT_W).items_center().cursor_pointer()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click(() => run("agent.focus", { terminal: a.address }))
+        .on_click(() => { run("agent.focus", { terminal: a.address }); showTerminals(); })
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); agentMenu(a); })
         .child(this.seatedFigure(a)
           .child(div().id(`bench-dot-${a.address}`).absolute().right(0).top(0).size(8).rounded(4).bg(t[a.status] ?? t.idle)
@@ -421,7 +436,7 @@ export default class Tennis extends View {
       .transition("top", { duration: 500, easing: "ease-in-out" })
       .on_hover(this.hover(a.address))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click(() => run("agent.focus", { terminal: a.address }))
+      .on_click(() => { run("agent.focus", { terminal: a.address }); showTerminals(); })
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); agentMenu(a); })
       .child(badge)
       .child(figure)

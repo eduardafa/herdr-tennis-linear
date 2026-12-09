@@ -1,0 +1,29 @@
+{
+  "place": "none",
+  "title": "Post-its",
+  "palette": [
+    {
+      "title": "Toggle Post-its",
+      "command": "post-its.toggle",
+      "words": "notes sticky terminals switch"
+    },
+    {
+      "title": "Post-its",
+      "command": "layout.select",
+      "args": {
+        "stack": "tennis-views",
+        "child": "tennis-post-its"
+      },
+      "words": "notes sticky todo reminders"
+    },
+    {
+      "title": "Back to terminals",
+      "command": "layout.select",
+      "args": {
+        "stack": "tennis-views",
+        "child": "tennis-play"
+      },
+      "words": "post-its notes"
+    }
+  ]
+}

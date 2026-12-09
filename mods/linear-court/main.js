@@ -101,6 +101,14 @@ const tint = (color, alpha, fallback) => (/^#[0-9a-f]{6}$/i.test(color ?? "") ? 
 const clock = (date) => `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 const byWorkflow = (a, b) => (STATE_TYPE_ORDER[a.type] ?? 9) - (STATE_TYPE_ORDER[b.type] ?? 9) || a.position - b.position;
 const label = (text, t) => div().pt(8).pb(3).px(6).text_size(10).font_weight(800).text_color(t.dim).child(text);
+const POST_ITS_KEY = "postits.byIssue";
+const POST_IT_YELLOW = "#fff176";
+const POST_IT_URGENT = "#ff8a80";
+const postItsOn = (issue) => {
+  const links = shared(POST_ITS_KEY);
+  const list = links?.issues?.[issue.identifier];
+  return list?.length ? { view: links.view, list } : null;
+};
 const spacesOn = (identifier) => {
   const mentions = new RegExp(`(^|[^a-z0-9])${identifier.toLowerCase()}([^0-9]|$)`);
   const onBranch = (branch) => Boolean(branch) && mentions.test(branch.toLowerCase());
@@ -321,6 +329,7 @@ export default class LinearCourt extends View {
             .when(Boolean(orphan), (el) => el.tooltip(`Sub-issue of ${issue.parent.identifier}: ${issue.parent.title}`))
             .child(orphan ? `${issue.parent.identifier} › ${issue.identifier}` : issue.identifier))
           .when(kids.length > 0, (el) => el.child(this.subIssuesChip(issue, kids, t)))
+          .when(Boolean(postItsOn(issue)), (el) => el.child(this.postItsChip(issue, t)))
           .when(Boolean(agent), (el) => el.child(div().font_weight(700)
             .text_color(agent.status === "working" ? t.working : t[agent.status] ?? t.muted).child(sport().call[agent.status] ?? "")))
           .child(div().flex_1())
@@ -329,6 +338,20 @@ export default class LinearCourt extends View {
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_click((_e, cx) => { cx.stop_propagation(); this.copyBranch(issue); })
             .child("Copy branch")))));
+  }
+
+  postItsChip(issue, t) {
+    const { view, list } = postItsOn(issue);
+    const urgent = list.some((note) => note.urgent);
+    const color = urgent ? POST_IT_URGENT : POST_IT_YELLOW;
+    const lines = list.map((note) => (note.due ? `${note.text} (due ${note.due})` : note.text)).join(" / ");
+    return h_flex().id(`issue-postits-${issue.identifier}`).flex_none().gap(3).items_center().px(4).rounded(4).cursor_pointer()
+      .bg(color + "2e").hover((s) => s.bg(color + "55"))
+      .tooltip(`${list.length} post-it${list.length === 1 ? "" : "s"}: ${lines}`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); if (view) run("layout.select", view); })
+      .child(div().size(7).rounded(1).bg(color))
+      .child(div().font_weight(700).text_color(t.foreground).child(String(list.length)));
   }
 
   copyBranch(issue) {

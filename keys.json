@@ -1,0 +1,5 @@
+{
+  "layout:Tennis-Linear": {
+    "cmd-shift-y": "post-its.toggle"
+  }
+}

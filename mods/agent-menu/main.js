@@ -1,6 +1,21 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, spaces, run, props, closeOverlay, openOverlay, theme } from "herdr";
+import { agents, spaces, run, props, closeOverlay, openOverlay, theme, layout } from "herdr";
+
+function showTerminals() {
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return null;
+    const target = node.type === "stack" ? node.header?.content?.props?.terminals : null;
+    if (target) return { stack: node.id, child: target };
+    for (const child of node.children ?? []) {
+      const hit = walk(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const view = walk(layout());
+  if (view) run("layout.select", view);
+}
 
 const ICONS = "mods/workspace-chrome";
 
@@ -10,7 +25,7 @@ const agentName = (a) =>
 function items(a) {
   const name = agentName(a);
   return [
-    { label: "Go to agent", icon: "terminal", act: () => run("agent.focus", { terminal: a.address }) },
+    { label: "Go to agent", icon: "terminal", act: () => { run("agent.focus", { terminal: a.address }); showTerminals(); } },
     { label: "Peek", icon: "search", act: () => run("terminal.peek", { terminal: a.address }) },
     {
       label: "Rename",
