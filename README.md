@@ -38,7 +38,7 @@ To start agents on issues from a fresh worktree, list your repos in `~/.config/h
 - Pick a court with the Hard (NY or MEL), Grass, Clay and Indoor buttons on the scoreboard, or a tennis theme in Settings. After installing, restart Herdr once so it loads the Melbourne theme.
 - Each player wears its space's color, except on grass, where everyone wears white.
 - An agent working with no partner on the other side rallies with a ball machine instead.
-- Click a player, or an agent in the left panel, to jump to that agent; from Post-its this brings back the Terminals page.
+- Click a player, or an agent in the left panel, to jump to that agent; from Post-its, GitHub or Code changes this brings back the Terminals page.
 - Hover over a player to see its model, program, what it's doing, its branch and when it started.
 - Right-click a player, or an agent in the left panel, for its menu: go to it, peek at it, rename it, pin it to the top, split a shell beside it, or close it. A renamed agent shows its new name everywhere; renaming it to nothing goes back to its space's name.
 - Agents in Rally and Challenge show how long they've been in that status in the left panel.
@@ -47,6 +47,32 @@ To start agents on issues from a fresh worktree, list your repos in `~/.config/h
 - Click a section header, the Spaces header or a repo's arrow to fold it.
 - "Order of play" groups your issues by status or by project. By project, sub-issues fold under their parent (click "N sub-issues" to show them); by status, each issue stays under its own status and shows its parent's ID.
 - In "Order of play", click an issue to open it in Linear, or right-click it to serve it, change its status, priority or title, comment, or see its parent and sub-issues. Copy branch copies its Linear branch name. The arrow in the header folds the panel.
+
+## GitHub
+
+The third view, GITHUB, shows your open pull requests from the GitHub CLI (`gh`, signed in with `gh auth login`), in two tabs.
+
+- **My PRs**: the PRs you wrote and the ones assigned to you, grouped by repository, most recently updated first. Each shows whether it's approved, has changes requested or is waiting on reviewers, its open review threads, merge conflicts, merge queue or auto-merge, and "Assigned to you" when someone else wrote it.
+- **Review requests**: PRs waiting on your review, grouped by repository. People's PRs come first, longest waiting at the top; bot PRs (dependabot) fold under "N bot PRs". A "Code owner" badge marks the ones you were asked to review as a code owner.
+- Both tabs group PRs by account (an organization or your own user), then by repository. Click Order to choose which accounts come first; the order is saved on each machine, so a work laptop can put the company first and a personal one your own repos.
+- Ready PRs are solid cards with a green stripe on the left; drafts are faded, with a dashed outline and no stripe.
+- Every PR shows its number, how long it has waited or when it was last updated, its size, its checks ("14/14 checks", red when any failed, amber while running) and labels. Click it to open it on GitHub; Copy branch copies its branch name.
+- The VIEW switch counts your PRs, then review requests from people and from bots. It refreshes every 3 minutes, and Herdr notifies you when a person asks for a new review.
+- When someone @mentions you (or a team you're on) on a pull request, Herdr shows a notification within a minute with who it was and what they wrote. Unread mentions also sit in a MENTIONS box at the top of the GitHub view; click one to open it and mark it read.
+
+## Code changes
+
+The fourth view, CODE CHANGES, shows what each agent changed.
+
+- Pick an agent on the left (the focused one is picked for you). **Uncommitted** shows everything not committed in its worktree, new files included; **Turns** lists each time it worked, so you see exactly what that turn changed; **Committed** shows its branch's commits since `origin/main`, whole or one at a time.
+- Turns are recorded in the background: Herdr snapshots the worktree when the agent starts working and when it goes idle, without touching your index or branches.
+- A Claude Code agent's edits to files outside its space show too, in an amber OUTSIDE THIS SPACE list, with the exact changes.
+
+## Resume Claude sessions
+
+Press `cmd-shift-r` (or "Resume a Claude session" in the palette) for your recent Claude Code sessions with their title, last prompt, folder, branch and when they were last active. Enter or a click resumes one in a new tab in its folder's space; a running one takes you to it.
+
+After your laptop restarts, Herdr notices the tabs that were running Claude and offers to resume them right where they were (Resume here, or Resume all).
 
 ## Post-its
 

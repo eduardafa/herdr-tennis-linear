@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Code changes",
+  "palette": [
+    { "title": "Code changes", "command": "layout.select", "args": { "stack": "tennis-views", "child": "tennis-changes" }, "words": "diff git turns uncommitted committed agents" }
+  ]
+}

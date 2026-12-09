@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Claude sessions",
+  "overlay": { "kind": "dialog", "width": 820, "height": 0.8 },
+  "palette": [
+    { "title": "Resume a Claude session", "command": "mod.open", "args": { "name": "claude-sessions" }, "words": "restore reopen continue closed exited restart claude session" }
+  ]
+}

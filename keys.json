@@ -1,4 +1,7 @@
 {
+  "global": {
+    "cmd-shift-r": "mod.open:claude-sessions"
+  },
   "layout:Tennis-Linear": {
     "cmd-shift-y": "post-its.toggle"
   }

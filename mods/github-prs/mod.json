@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "GitHub",
+  "palette": [
+    { "title": "GitHub", "command": "layout.select", "args": { "stack": "tennis-views", "child": "tennis-github" }, "words": "github pull requests prs review code reviews" }
+  ]
+}
