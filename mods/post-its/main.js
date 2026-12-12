@@ -43,12 +43,13 @@ const REMIND_HOURS = [9, 15];
 const REMIND_CHECK_MS = 60000;
 const LINKS_KEY = "postits.byIssue";
 const VIEW = { stack: "tennis-views", child: "tennis-post-its" };
-const FOCUS_KEY = "postits.focus";
 const GITHUB_KEY = "github.counts";
 const WORKTREES_KEY = "worktrees.counts";
 const CI_KEY = "ci.counts";
 const ISSUES_KEY = "linearboard.counts";
 const RELEASES_KEY = "releases.counts";
+const VIEW_PREFS_KEY = "postits.viewPrefs";
+const viewPrefs = () => shared(VIEW_PREFS_KEY) ?? { hidden: [], counts: true, views: [] };
 const FRESH_PRS_KEY = "github.fresh";
 const NEW_GREEN = "#3fb950";
 const UNDO_MS = 10000;
@@ -113,6 +114,7 @@ const SECTIONS = [
 
 const linearOn = () => props()?.linear !== false;
 const editorRole = () => props()?.role === "editor";
+const composerRole = () => props()?.role === "composer";
 const EDITED_KEY = "postits.edited";
 const DELETE_KEY = "postits.delete";
 const notesPath = () => `${appHome()}/${NOTES_FILE}`;
@@ -325,7 +327,7 @@ export default class PostIts extends View {
     this.linking = false;
     this.issueError = null;
     this.draft = emptyDraft();
-    this.composerOpen = JSON.parse(localStorage.getItem("post-its.composerOpen") ?? "false");
+    this.composerOpen = composerRole();
     this.draftCalendar = CalendarState.new();
     this.draftCalendarOpen = false;
     this.picker = null;
@@ -334,8 +336,8 @@ export default class PostIts extends View {
     this.loadingIssues = false;
     this.reload(cx);
     cx.timer.every(RELOAD_MS, (cx) => this.reload(cx));
+    if (composerRole()) cx.timer.after(120, () => this.add.focus());
     if (!checking() && !props()?.role) {
-      this.seenFocus = shared(FOCUS_KEY);
       this.seenEdit = shared(EDITED_KEY);
       this.seenDelete = shared(DELETE_KEY)?.at;
       cx.timer.every(300, (cx) => {
@@ -347,12 +349,6 @@ export default class PostIts extends View {
         if (asking?.at && asking.at !== this.seenDelete) {
           this.seenDelete = asking.at;
           this.askDelete({ id: asking.id }, cx);
-        }
-        const asked = shared(FOCUS_KEY);
-        if (asked !== this.seenFocus) {
-          this.seenFocus = asked;
-          this.add.focus();
-          cx.notify();
         }
         if (this.undo && Date.now() > this.undo.until) {
           this.undo = null;
@@ -373,6 +369,20 @@ export default class PostIts extends View {
       cx.timer.every(ISSUE_REFRESH_MS, (cx) => this.refreshIssues(cx));
       cx.timer.every(REMIND_CHECK_MS, () => this.remind());
       cx.timer.every(1000, (cx) => this.trackPrs(cx));
+      this.savedPrefs = localStorage.getItem("post-its.viewPrefs") ?? '{"hidden":[],"counts":true}';
+      setShared(VIEW_PREFS_KEY, { ...viewPrefs(), ...JSON.parse(this.savedPrefs) });
+      cx.timer.every(500, () => {
+        const prefs = viewPrefs();
+        const json = JSON.stringify({ hidden: prefs.hidden ?? [], counts: prefs.counts !== false });
+        if (json !== this.savedPrefs) {
+          this.savedPrefs = json;
+          localStorage.setItem("post-its.viewPrefs", json);
+        }
+        const { stack, terminals } = props();
+        if ((prefs.hidden ?? []).includes(this.activeView())) run("layout.select", { stack, child: terminals });
+        const views = this.viewLabels ? Object.entries(this.viewLabels).map(([child, label]) => ({ child, label, fixed: child === terminals })) : [];
+        if (JSON.stringify(views) !== JSON.stringify(prefs.views ?? [])) setShared(VIEW_PREFS_KEY, { ...prefs, views });
+      });
       cx.spawn(async (cx) => {
         for (;;) {
           const command = await nextCommand();
@@ -380,7 +390,6 @@ export default class PostIts extends View {
           const { stack, terminals, notes } = props();
           const toNotes = this.activeView() !== notes;
           run("layout.select", { stack, child: toNotes ? notes : terminals });
-          if (toNotes) setShared(FOCUS_KEY, Date.now());
           cx.notify();
         }
       });
@@ -432,7 +441,7 @@ export default class PostIts extends View {
     );
     cx.spawn(async (cx) => {
       await this.writes;
-      if (editorRole()) setShared(EDITED_KEY, Date.now());
+      if (editorRole() || composerRole()) setShared(EDITED_KEY, Date.now());
       cx.notify();
     });
   }
@@ -519,11 +528,61 @@ export default class PostIts extends View {
     this.draft = emptyDraft();
     this.draftCalendarOpen = false;
     this.managingTags = false;
-    this.composerOpen = false;
-    localStorage.setItem("post-its.composerOpen", "false");
     if (this.picker?.target === "draft") this.picker = null;
     this.change(cx, (notes) => [...notes, note]);
     if (!note.issue) this.linkMentioned(note, cx);
+    if (composerRole()) {
+      cx.spawn(async () => {
+        await this.writes;
+        setShared(EDITED_KEY, Date.now());
+        closeOverlay(props().overlay);
+      });
+    }
+  }
+
+  openComposer() {
+    openOverlay({ mod: "post-its", kind: "dialog", modal: true, frame: "none", width: 1, height: 1, props: { role: "composer", linear: props()?.linear } });
+  }
+
+  composerRoot(t) {
+    const close = () => closeOverlay(props().overlay);
+    const stop = (_e, cx) => cx.stop_propagation();
+    const room = Math.max(240, (this.height ?? 700) - 48);
+    const fits = this.composerHeight ? Math.min(this.composerHeight + 2, room) : room;
+    const zoom = () => Number(settings().zoom) || 1;
+    return h_flex().id("post-its-new").size_full().p(24).bg("#00000080").items_center().justify_center().text_size(13).track_focus(this.handle)
+      .on_size_change((size, cx) => { this.height = size.height / zoom(); cx.notify(); })
+      .on_key_down((e, cx) => {
+        const format = this.focusedField && FORMATS.find((f) => f.keys === e.keystroke);
+        if (format) { cx.stop_propagation(); this.toggleMark(this.focusedField, format.mark, cx); return; }
+        if (e.key !== "escape") return;
+        cx.stop_propagation();
+        if (this.picker) { this.picker = null; cx.notify(); }
+        else if (this.managingTags) { this.managingTags = false; this.renamingTag = null; cx.notify(); }
+        else if (this.draftCalendarOpen) { this.draftCalendarOpen = false; cx.notify(); }
+        else close();
+      })
+      .on_mouse_down("left", stop)
+      .on_click(() => close())
+      .child(v_flex().id("post-its-new-card").flex_none().w(640).max_w_full().h(fits).overflow_y_scrollbar().rounded(10)
+        .bg(t.chrome).border_1().border_color(t.border).shadow_lg()
+        .on_mouse_down("left", stop)
+        .on_click(stop)
+        .child(v_flex().id("post-its-new-body").flex_none().w_full().p(14).gap(10)
+        .on_size_change((size, cx) => {
+          const height = size.height / zoom();
+          if (Math.abs(height - (this.composerHeight ?? 0)) > 1) { this.composerHeight = height; cx.notify(); }
+        })
+        .child(h_flex().flex_none().gap(8).items_center()
+          .child(div().size(12).flex_none().rounded(2).bg(NOTE_YELLOW))
+          .child(div().text_size(14).font_weight(700).text_color(t.foreground).child("New post-it"))
+          .child(div().flex_1())
+          .child(div().id("post-its-new-close").p(4).rounded(4).cursor_pointer().text_color(t.dim)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Close without adding (Esc)")
+            .on_click(() => close())
+            .child(svg("mods/workspace-chrome/x.svg").size(12))))
+        .child(this.composer(t))));
   }
 
   linkMentioned(note, cx) {
@@ -1527,7 +1586,7 @@ export default class PostIts extends View {
     const { tag, color, linked } = this.filter;
     const set = (fields) => (cx) => { this.filter = { ...this.filter, ...fields }; cx.notify(); };
     const tags = [...TAGS.map((x) => [x.name, x.label, x.color]), ...this.customTags().map((name) => [name, `#${name}`, t.accent])];
-    return h_flex().flex_none().w_full().px(20).mt(12).pb(4).gap(10).flex_wrap().items_center().justify_center()
+    return h_flex().flex_1().min_w(0).gap(10).flex_wrap().items_center()
       .child(div().text_size(10.5).font_weight(800).text_color(this.filtering() ? t.accent : t.dim).child("FILTERS"))
       .child(div().id("post-its-search").w(220).h(28).px(8).flex().items_center().rounded(6).bg(t.background)
         .border_1().border_color(t.input).cursor_text()
@@ -1566,7 +1625,7 @@ export default class PostIts extends View {
     const done = visible.filter((n) => n.done).sort((a, b) => (b.doneAt ?? "").localeCompare(a.doneAt ?? ""));
     if (!all.length) {
       return v_flex().px(20).py(14).gap(4).text_size(12.5).text_color(t.dim)
-        .child(div().child("No post-its yet. Type one above and press Enter."));
+        .child(div().child("No post-its yet. Click New post-it to add one."));
     }
     if (!visible.length) {
       return div().px(20).py(14).text_size(12.5).text_color(t.dim).child("No notes match these filters.");
@@ -1704,6 +1763,9 @@ export default class PostIts extends View {
     const labels = { [terminals]: "TERMINALS", [notes]: "POST-ITS", ...(github ? { [github]: "PRS" } : {}), ...(changes ? { [changes]: "DIFFS" } : {}), ...(worktrees ? { [worktrees]: "WORKTREES" } : {}), ...(ci ? { [ci]: "CI" } : {}), ...(issues ? { [issues]: "LINEAR" } : {}), ...(releases ? { [releases]: "RELEASES" } : {}) };
     this.viewOrder = this.viewOrder ?? JSON.parse(localStorage.getItem("post-its.viewOrder") ?? "[]");
     const order = [...this.viewOrder.filter((child) => labels[child]), ...Object.keys(labels).filter((child) => !this.viewOrder.includes(child))];
+    this.viewLabels = Object.fromEntries(order.map((child) => [child, labels[child]]));
+    const prefs = viewPrefs();
+    const shown = order.filter((child) => child === terminals || !(prefs.hidden ?? []).includes(child));
     const items = (child) => counts.find((c) => c.view === child).items;
     const drag = this.tabDrag;
     this.tabWidths = this.tabWidths ?? {};
@@ -1722,7 +1784,7 @@ export default class PostIts extends View {
       const x = e.local_position.x;
       if (!this.tabDrag.moved && Math.abs(x - this.tabDrag.startX) < TAB_DRAG_START) return;
       this.tabDrag.moved = true;
-      const rest = order.filter((child) => child !== this.tabDrag.child);
+      const rest = shown.filter((child) => child !== this.tabDrag.child);
       let edge = TAB_BAR_PAD, slot = rest.length;
       for (let i = 0; i < rest.length; i++) {
         const width = this.tabWidths[rest[i]] ?? 0;
@@ -1730,20 +1792,20 @@ export default class PostIts extends View {
         edge += width + TAB_GAP;
       }
       rest.splice(slot, 0, this.tabDrag.child);
-      if (rest.join() !== order.join()) this.viewOrder = rest;
+      if (rest.join() !== shown.join()) this.viewOrder = [...rest, ...order.filter((child) => !shown.includes(child))];
       cx.notify();
     };
     return h_flex().id("view-tabs").size_full().px(TAB_BAR_PAD).gap(TAB_GAP).items_end().bg(t.chrome).border_b(1).border_color(t.border)
       .on_window_mouse_move(moveDrag)
       .on_window_mouse_up("left", endDrag)
       .on_mouse_down("left", (e, cx) => {
-        const hit = order.find((child) => this.tabHover === child);
+        const hit = shown.find((child) => this.tabHover === child);
         if (!hit) return;
         this.tabDragged = false;
         this.tabDrag = { child: hit, startX: e.local_position?.x ?? 0, moved: false };
         cx.notify();
       })
-      .children(order.map((child) => {
+      .children(shown.map((child) => {
         const on = active === child;
         const dragging = drag?.moved && drag.child === child;
         return h_flex().id(`view-${child}`).h(33).px(16).gap(10).items_center().cursor_pointer().rounded_t(9)
@@ -1762,8 +1824,41 @@ export default class PostIts extends View {
             .tooltip(`${this.newPrs} new pull request${this.newPrs === 1 ? "" : "s"} for you since you last looked`)
             .child(div().size(6).rounded(3).bg("#0d1117").loop("opacity", { from: 0.3, to: 1, period: 900 }))
             .child(`${this.newPrs} NEW`)))
-          .child(renderCounts(items(child)));
-      }));
+          .when(prefs.counts !== false, (el) => el.child(renderCounts(items(child))));
+      }))
+      .child(div().flex_1())
+      .child(div().id("view-settings").flex_none().mb(5).size(26).flex().items_center().justify_center().rounded(6).cursor_pointer()
+        .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("Choose which views show as tabs")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click(() => openOverlay({ mod: "post-its", kind: "popup", width: 250, height: 96 + 30 * order.length, props: { role: "views" } }))
+        .child(svg("mods/workspace-chrome/settings.svg").size(14)));
+  }
+
+  viewsMenu(t) {
+    const prefs = viewPrefs();
+    const hidden = new Set(prefs.hidden ?? []);
+    const save = (change) => setShared(VIEW_PREFS_KEY, { ...viewPrefs(), ...change });
+    const box = (on, enabled) => div().flex_none().size(14).rounded(3).border_1().border_color(on ? t.accent : t.border)
+      .bg(on ? t.accent : "#00000000").when(!enabled, (el) => el.opacity(0.5))
+      .flex().items_center().justify_center()
+      .when(on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(10).text_color(t.accent_foreground)));
+    return v_flex().id("views-menu").size_full().p(8).gap(1).bg(t.raised).border_1().border_color(t.border).rounded(8).text_size(12.5)
+      .child(div().px(6).pt(2).pb(6).text_size(10.5).font_weight(800).text_color(t.dim).child("SHOW THESE VIEWS"))
+      .children((prefs.views ?? []).map((view) => {
+        const on = view.fixed || !hidden.has(view.child);
+        return h_flex().id(`views-${view.child}`).h(28).px(6).gap(9).items_center().rounded(5)
+          .when(!view.fixed, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_click(() => save({ hidden: on ? [...hidden, view.child] : [...hidden].filter((c) => c !== view.child) })))
+          .when(Boolean(view.fixed), (el) => el.tooltip("Terminals always shows"))
+          .child(box(on, !view.fixed))
+          .child(div().flex_1().text_color(on ? t.foreground : t.muted).font_weight(600).child(view.label));
+      }))
+      .child(div().my(6).h(1).bg(t.border))
+      .child(h_flex().id("views-counts").h(28).px(6).gap(9).items_center().rounded(5).cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click(() => save({ counts: prefs.counts === false }))
+        .child(box(prefs.counts !== false, true))
+        .child(div().flex_1().text_color(t.foreground).child("Show counts on tabs")));
   }
 
   panelButton(id, icon, text, on, t, onClick, afterChips = true) {
@@ -1776,37 +1871,6 @@ export default class PostIts extends View {
       .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
       .child(icon)
       .child(text);
-  }
-
-  draftChoices() {
-    const d = this.draft;
-    return (this.draftDetails.value().trim() ? 1 : 0) + d.tags.length + (d.due ? 1 : 0) + (d.repeat ? 1 : 0) + (d.color && d.color !== "yellow" ? 1 : 0) + (d.issue ? 1 : 0);
-  }
-
-  optionsToggle(t) {
-    const open = this.composerOpen;
-    const picked = this.draftChoices();
-    return h_flex().id("post-its-options").flex_none().h(34).px(12).gap(6).items_center().rounded(6).cursor_pointer()
-      .bg(open ? tint(t.accent, "33", t.selected) : t.raised).border_1().border_color(open ? t.accent : t.border).shadow_sm()
-      .text_size(12).font_weight(700).text_color(t.foreground)
-      .hover((s) => s.bg(open ? tint(t.accent, "4d", t.hover) : t.hover))
-      .tooltip(open ? "Hide the options" : "Details, tags, due date, repeat, colour and Linear issue")
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => {
-        this.composerOpen = !open;
-        localStorage.setItem("post-its.composerOpen", JSON.stringify(this.composerOpen));
-        if (!this.composerOpen) {
-          this.managingTags = false;
-          this.draftCalendarOpen = false;
-          if (this.picker?.target === "draft") this.picker = null;
-        }
-        cx.notify();
-      })
-      .child(svg("mods/workspace-chrome/layers.svg").size(12))
-      .child("Options")
-      .when(picked > 0 && !open, (el) => el.child(div().px(5).rounded(7).bg(t.accent).text_color(t.accent_foreground)
-        .text_size(10.5).font_weight(800).child(String(picked))))
-      .child(svg(open ? "mods/post-its/chevron-up.svg" : chevron("down")).size(11));
   }
 
   composer(t) {
@@ -1867,14 +1931,12 @@ export default class PostIts extends View {
       this.draft = { ...this.draft, color: key };
       cx.notify();
     });
-    return v_flex().id("post-its-composer").flex_none().w_full().mt(2).max_w(640).p(12).gap(9).rounded(10)
-      .bg(t.chrome).border_1().border_color(t.border)
+    return v_flex().id("post-its-composer").flex_none().w_full().gap(9)
       .child(h_flex().gap(8).items_center()
         .child(div().id("post-its-add").flex_1().min_w(0).h(34).px(10).flex().items_center().rounded(6).bg(t.background)
           .border_1().border_color(t.input).cursor_text()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(Input.new(this.add).h_full().w_full().text_size(13).text_color(t.foreground)))
-        .child(this.optionsToggle(t))
         .child(h_flex().id("post-its-add-button").flex_none().h(34).px(14).gap(5).items_center().rounded(6).cursor_pointer()
           .bg(t.accent).text_color(t.accent_foreground).text_size(12.5).font_weight(700)
           .hover((s) => s.opacity(0.88))
@@ -1903,8 +1965,10 @@ export default class PostIts extends View {
 
   render() {
     const t = theme();
+    if (props()?.role === "views") return this.viewsMenu(t);
     if (props()?.role === "switch") return this.switcher(t);
     if (editorRole()) return this.editorRoot(t);
+    if (composerRole()) return this.composerRoot(t);
     if (this.width !== null && this.width < RAIL_BELOW_PX) return this.rail(t);
     const open = this.notes.filter((n) => !n.done);
     const overdue = open.filter((n) => sectionOf(n) === "overdue").length;
@@ -1926,14 +1990,21 @@ export default class PostIts extends View {
         else if (this.editing) this.stopEditing(cx);
         else this.add.blur();
       })
-      .child(h_flex().h(48).flex_none().px(20).gap(10).items_center().text_size(12).text_color(t.dim)
+      .child(h_flex().min_h(48).flex_none().px(20).py(8).gap(10).items_center().text_size(12).text_color(t.dim)
         .child(div().size(14).flex_none().rounded(2).bg(NOTE_YELLOW))
-        .child(div().text_size(15).font_weight(700).text_color(t.foreground).child("Post-its"))
-        .child(div().child(String(open.length)))
-        .when(overdue > 0, (el) => el.child(div().px(6).rounded(8).text_size(10.5).font_weight(700)
-          .bg(tint(t.blocked, "26", t.raised)).text_color(t.blocked).child(`${overdue} overdue`))))
-      .child(h_flex().flex_none().w_full().px(20).justify_center().child(this.composer(t)))
-      .when(this.loaded && this.notes.length > 0, (el) => el.child(this.filterBar(t, this.notes.filter((n) => this.matches(n)).length, this.notes.length)))
+        .child(div().flex_none().text_size(15).font_weight(700).text_color(t.foreground).child("Post-its"))
+        .child(div().flex_none().child(String(open.length)))
+        .when(overdue > 0, (el) => el.child(div().flex_none().px(6).rounded(8).text_size(10.5).font_weight(700)
+          .bg(tint(t.blocked, "26", t.raised)).text_color(t.blocked).child(`${overdue} overdue`)))
+        .child(div().flex_none().w(14))
+        .when(this.loaded && this.notes.length > 0, (el) => el.child(this.filterBar(t, this.notes.filter((n) => this.matches(n)).length, this.notes.length)))
+        .when(!(this.loaded && this.notes.length > 0), (el) => el.child(div().flex_1()))
+        .child(h_flex().id("post-its-new-button").flex_none().h(32).px(14).gap(6).items_center().rounded(7).cursor_pointer()
+          .bg(t.accent).text_color(t.accent_foreground).text_size(12.5).font_weight(700)
+          .hover((s) => s.opacity(0.88))
+          .on_click(() => this.openComposer())
+          .child(svg("mods/workspace-chrome/plus.svg").size(13))
+          .child("New post-it")))
       .child(v_flex().id("post-its-list").flex_1().min_h(0).mt(4).overflow_y_scrollbar().child(this.body(t)))
       .when(Boolean(this.undo), (el) => el.child(this.undoBar(t)))
       .child(h_flex().h(26).flex_none().px(20).text_size(11).text_color(footerColor)
