@@ -1,6 +1,10 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { theme, exec, notify, setShared, shared, checking, props } from "herdr";
+import {
+  ChecksPanel, fetchChecks, checkCounts, DATA_KEY as CHECKS_KEY, COUNTS_KEY as CHECK_COUNTS_KEY, REFRESH_KEY as CHECKS_REFRESH_KEY,
+  WATCHER_KEY as CHECKS_WATCHER_KEY, IDLE_MS, BUSY_MS, POLL_MS, STARTUP_MS, WATCHER_STALE_MS, TICK_MS,
+} from "./checks.js";
 
 const REFRESH_MS = 180000;
 const MENTIONS_MS = 60000;
@@ -130,13 +134,77 @@ export default class GitHub extends View {
     this.mentionsLoaded = false;
     this.ownerOrder = JSON.parse(localStorage.getItem("github.ownerOrder") ?? "[]");
     this.ordering = false;
+    this.checks = new ChecksPanel();
+    this.checks.requestRefresh = (cx) => this.refreshChecks(cx);
+    this.checksOpen = new Map();
+    this.failingOnly = false;
+    this.scanningChecks = false;
+    this.seenChecksRefresh = shared(CHECKS_REFRESH_KEY) ?? 0;
     if (checking()) return;
     this.refresh(cx);
     cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
     if (watching()) {
       this.pollMentions(cx);
       cx.timer.every(MENTIONS_MS, (cx) => this.pollMentions(cx));
+      this.scanChecks(cx);
+      cx.timer.every(BUSY_MS, (cx) => {
+        const data = shared(CHECKS_KEY);
+        const busy = data?.prs?.some((pr) => pr.state === "running" || pr.queue);
+        if (busy || Date.now() - (data?.updated ?? 0) >= IDLE_MS - 1000) this.scanChecks(cx);
+      });
+      cx.timer.every(POLL_MS, (cx) => {
+        const asked = shared(CHECKS_REFRESH_KEY) ?? 0;
+        if (asked > this.seenChecksRefresh) {
+          this.seenChecksRefresh = asked;
+          this.scanChecks(cx);
+        }
+      });
+      return;
     }
+    cx.timer.after(STARTUP_MS, (cx) => { if (this.checksScanner()) this.scanChecks(cx); });
+    cx.timer.every(IDLE_MS, (cx) => { if (this.checksScanner()) this.scanChecks(cx); });
+    cx.timer.every(TICK_MS, (cx) => { if (shared(CHECKS_KEY)?.prs?.some((pr) => pr.state === "running" || pr.queue)) cx.notify(); });
+  }
+
+  checksScanner() {
+    return watching() || Date.now() - (shared(CHECKS_WATCHER_KEY) ?? 0) > WATCHER_STALE_MS;
+  }
+
+  refreshChecks(cx) {
+    if (this.checksScanner() && !watching()) this.scanChecks(cx);
+    else setShared(CHECKS_REFRESH_KEY, Date.now());
+  }
+
+  scanChecks(cx) {
+    if (this.scanningChecks) return;
+    this.scanningChecks = true;
+    cx.spawn(async (cx) => {
+      try {
+        const prs = await fetchChecks();
+        if (watching()) this.checks.announce(prs);
+        setShared(CHECKS_KEY, { prs, updated: Date.now(), error: null });
+        if (watching()) setShared(CHECKS_WATCHER_KEY, Date.now());
+        const counts = checkCounts(prs);
+        if (JSON.stringify(counts) !== JSON.stringify(shared(CHECK_COUNTS_KEY))) setShared(CHECK_COUNTS_KEY, counts);
+      } catch (e) {
+        setShared(CHECKS_KEY, { ...(shared(CHECKS_KEY) ?? { prs: [] }), error: String(e?.message ?? e) });
+      }
+      this.scanningChecks = false;
+      cx.notify();
+    });
+  }
+
+  checksFor(row) {
+    return this.ciById?.get(row.id) ?? null;
+  }
+
+  checksShown(ci) {
+    return this.checksOpen.get(ci.id) ?? (ci.state === "failed" || Boolean(ci.queue));
+  }
+
+  failing(row) {
+    const ci = this.checksFor(row);
+    return Boolean(ci) && (ci.state === "failed" || ci.queue?.overall === "failed");
   }
 
   pollMentions(cx) {
@@ -381,11 +449,32 @@ export default class GitHub extends View {
           .when(Boolean(row.checks), (el) => el.child(this.checksLabel(row, t)))
           .children(this.statusBadges(row, kind, t))
           .children(row.labels.map((label) => this.badge(label.name, `#${label.color}`, t)))))
+      .when(kind === "mine" && Boolean(this.checksFor(row)), (el) => {
+        const ci = this.checksFor(row);
+        const shown = this.checksShown(ci);
+        const summary = this.checks.summary(ci);
+        return el.child(h_flex().id(`checks-toggle-${row.id}`).flex_none().mt(1).px(7).py(2).gap(5).items_center().rounded(5).text_size(11)
+          .font_weight(600).text_color(summary.color)
+          .hover((s) => s.bg(t.hover))
+          .tooltip(shown ? "Hide the checks" : "Show the checks: workflows, failed job logs, re-runs and the merge queue")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); this.checksOpen.set(ci.id, !shown); cx.notify(); })
+          .child(summary.text)
+          .child(svg(`mods/workspace-chrome/chevron-${shown ? "down" : "right"}.svg`).size(10).text_color(t.dim)));
+      })
       .child(div().id(`branch-${kind}-${row.id}`).flex_none().mt(1).px(7).py(2).rounded(5).text_size(11).text_color(t.dim)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.copyBranch(row); })
         .child("Copy branch"));
+  }
+
+  prBlock(row, kind, t) {
+    const ci = kind === "mine" ? this.checksFor(row) : null;
+    if (!ci || !this.checksShown(ci)) return this.row(row, kind, t);
+    return v_flex().flex_none().w_full().gap(6)
+      .child(this.row(row, kind, t))
+      .child(div().flex_none().w_full().pl(13).child(this.checks.details(ci, Date.now(), t)));
   }
 
   repoGroup(name, rows, kind, t) {
@@ -412,7 +501,7 @@ export default class GitHub extends View {
           .child(svg(BOT_ICON).size(11)).child(String(bots.length))))
         .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).text_color(t.dim)))
       .when(!folded, (el) => el
-        .children(people.map((row) => this.row(row, kind, t)))
+        .children(people.map((row) => this.prBlock(row, kind, t)))
         .when(splitBots && !people.length, (el) => el.child(div().text_size(12).text_color(t.dim).child("No people waiting here, only bots.")))
         .when(bots.length > 0, (el) => el
           .child(h_flex().id(`bots-${key}`).mt(2).gap(6).items_center().cursor_pointer().text_size(11).text_color(t.dim)
@@ -458,8 +547,8 @@ export default class GitHub extends View {
     }
     if (!this.data) return div().py(14).text_size(12.5).text_color(t.dim).child("Loading your pull requests...");
     const tab = TABS.find((x) => x.key === this.tab) ?? TABS[0];
-    const rows = this.data[tab.key];
-    if (!rows.length) return div().py(14).text_size(12.5).text_color(t.dim).child(tab.empty);
+    const rows = this.failingOnly && tab.key === "mine" ? this.data.mine.filter((row) => this.failing(row)) : this.data[tab.key];
+    if (!rows.length) return div().py(14).text_size(12.5).text_color(t.dim).child(this.failingOnly && tab.key === "mine" ? "None of your PRs has failing checks." : tab.empty);
     const people = (list) => list.filter((row) => !row.bot).length;
     return v_flex().pb(20).children(this.owners().filter((owner) => rows.some((row) => row.owner === owner)).map((owner) => {
       const repos = new Map();
@@ -499,6 +588,25 @@ export default class GitHub extends View {
     cx.notify();
   }
 
+  failingButton(t) {
+    const on = this.failingOnly;
+    const count = (this.data?.mine ?? []).filter((row) => this.failing(row)).length;
+    const color = count ? RED : t.dim;
+    return h_flex().id("github-failing").flex_none().h(34).px(12).gap(6).items_center().rounded(8).cursor_pointer()
+      .bg(on ? `${RED}26` : t.raised).border_1().border_color(on ? RED : t.border)
+      .text_size(12).font_weight(700).text_color(t.foreground)
+      .hover((s) => s.bg(t.hover))
+      .tooltip("Show only your PRs with failing checks")
+      .on_click((_e, cx) => {
+        this.failingOnly = !on;
+        if (this.failingOnly) { this.tab = "mine"; localStorage.setItem("github.tab", "mine"); }
+        cx.notify();
+      })
+      .child(div().size(8).rounded_full().bg(color))
+      .child("Failing checks")
+      .child(div().font_weight(800).text_color(color).child(String(count)));
+  }
+
   orderButton(t) {
     const on = this.ordering;
     return h_flex().id("github-order").flex_none().h(34).px(12).gap(6).items_center().rounded(8).cursor_pointer()
@@ -532,7 +640,8 @@ export default class GitHub extends View {
     if (watching()) return div();
     const t = theme();
     const status = this.loading ? "Refreshing..." : this.updated ? `${this.error ? "Refresh failed, last" : "Updated"} ${clock(this.updated)}` : "";
-    return v_flex().id("github").size_full().min_h(0).bg(t.background).text_size(13)
+    this.ciById = new Map((shared(CHECKS_KEY)?.prs ?? []).map((pr) => [pr.id, pr]));
+    return v_flex().id("github").relative().size_full().min_h(0).bg(t.background).text_size(13)
       .child(h_flex().h(48).flex_none().px(20).gap(10).items_center().text_size(12).text_color(t.dim)
         .child(svg(PR_ICON).size(14).text_color(t.accent))
         .child(div().text_size(15).font_weight(700).text_color(t.foreground).child("Pull requests"))
@@ -540,12 +649,13 @@ export default class GitHub extends View {
         .child(div().child(status))
         .child(div().id("github-refresh").px(8).py(3).rounded(5).cursor_pointer().bg(t.raised).text_color(t.foreground)
           .hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => this.refresh(cx))
+          .on_click((_e, cx) => { this.refresh(cx); this.refreshChecks(cx); })
           .child("Refresh")))
       .when(Boolean(this.mentionsBox(t)), (el) => el.child(h_flex().flex_none().w_full().px(20).justify_center().child(this.mentionsBox(t))))
-      .child(h_flex().flex_none().w_full().px(20).mt(6).gap(8).items_center().justify_center().child(this.tabs(t)).child(this.orderButton(t)))
+      .child(h_flex().flex_none().w_full().px(20).mt(6).gap(8).items_center().justify_center().child(this.tabs(t)).child(this.failingButton(t)).child(this.orderButton(t)))
       .when(this.ordering, (el) => el.child(h_flex().flex_none().w_full().px(20).justify_center().child(this.orderPanel(t))))
       .child(v_flex().id("github-list").flex_1().min_h(0).mt(4).overflow_y_scrollbar()
-        .child(h_flex().w_full().px(20).justify_center().child(v_flex().w_full().max_w(920).child(this.body(t)))));
+        .child(h_flex().w_full().px(20).justify_center().child(v_flex().w_full().max_w(920).child(this.body(t)))))
+      .when(Boolean(this.checks.confirm), (el) => el.child(this.checks.confirmDialog(t)));
   }
 }

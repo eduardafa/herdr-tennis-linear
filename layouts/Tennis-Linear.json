@@ -58,7 +58,6 @@
             "github": "tennis-github",
             "changes": "tennis-changes",
             "worktrees": "tennis-worktrees",
-            "ci": "tennis-ci",
             "issues": "tennis-linear-board",
             "releases": "tennis-releases"
           }
@@ -241,14 +240,6 @@
           }
         },
         {
-          "id": "tennis-ci",
-          "type": "block",
-          "background": "background",
-          "content": {
-            "mod": "ci"
-          }
-        },
-        {
           "id": "tennis-linear-board",
           "type": "block",
           "background": "background",
@@ -321,20 +312,6 @@
       "resizable": false,
       "content": {
         "mod": "worktrees",
-        "props": {
-          "role": "watch"
-        }
-      }
-    },
-    {
-      "id": "tennis-ci-watch",
-      "type": "block",
-      "size": {
-        "px": 0
-      },
-      "resizable": false,
-      "content": {
-        "mod": "ci",
         "props": {
           "role": "watch"
         }

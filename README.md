@@ -62,6 +62,8 @@ When a pull request you wrote, are assigned or are asked to review shows up whil
 - Every PR shows its number, how long it has waited or when it was last updated, its size, its checks ("14/14 checks", red when any failed, amber while running) and labels. Click it to open it on GitHub; Copy branch copies its branch name.
 - The VIEW switch counts your PRs, then review requests from people and from bots. It refreshes every 3 minutes, and Herdr notifies you when a person asks for a new review.
 - When someone @mentions you (or a team you're on) on a pull request, Herdr shows a notification within a minute with who it was and what they wrote. Unread mentions also sit in a MENTIONS box at the top of the Pull requests view; click one to open it and mark it read.
+- Your own PRs show their checks. The Checks button on each card ("2 failing", "1 running", "Checks passed") unfolds them: failing and running workflows, with the passed ones folded into one line; a failed workflow's jobs, where **Show log** shows the lines before the first error and the errors, with Copy and Open job; **Re-run failed jobs**; **Cancel** for a running run, after asking; and, for a PR in the merge queue, its position, the estimated time to merge and the queue's own checks. Failing PRs and PRs in the merge queue start unfolded. When a workflow runs more than once on the same commit, the latest run counts; if GitHub still shows the PR as failing because of an older run a later one replaced, the card says so.
+- **Failing checks**, next to the tabs, shows only your PRs with failing checks. The VIEW switch adds a red count of them, and Herdr notifies you when a PR's checks finish. Checks refresh every 30 seconds while any are running, else every minute.
 
 ## Diffs
 
@@ -81,15 +83,6 @@ The WORKTREES view lists every checkout of the git repos open in your spaces, gr
 - **Open** starts a new space in that folder, or **Go to space** switches to the one already there; **New Claude** starts Claude there. The space's name and its agents show on the row.
 - A row is **Ready to remove** when its PR is merged or closed and nothing is uncommitted, when its remote branch was deleted and nothing is left to push, or when its folder is gone. **Remove** asks first, deletes the folder and, when the PR is merged, the local branch. **Remove N ready** does that for all of them, except those with a space open.
 - Filters: All, In progress, Ready to remove. The search box narrows the list by folder, branch, PR number or title, Linear issue, last commit or space name. The VIEW switch counts the checkouts, and in green the ones ready to remove. Local state refreshes every minute; PRs and Linear every 3 minutes.
-
-## CI
-
-The CI view shows the checks on your open pull requests, failing ones first.
-
-- Each pull request shows its checks' state and how many workflows passed. Failing and running workflows are listed; the ones that passed fold into one line. When a workflow runs more than once on the same commit, the latest run counts, and skipped runs are only counted. If GitHub still shows the PR as failing because of an older failed or cancelled run that a later run replaced, the card says so.
-- A failed workflow opens to its jobs. **Show log** on a failed job shows the lines before the first error and the errors themselves, with Copy and Open job. **Re-run failed jobs** re-runs only those; **Cancel** stops a running run after asking.
-- A pull request in the merge queue shows its position, the estimated time to merge and the queue's own checks.
-- Herdr notifies you when a pull request's checks finish, with the failing workflows. The VIEW switch counts pull requests failing (red), running and passed. Checks refresh every 30 seconds while any are running, else every minute.
 
 ## Linear
 

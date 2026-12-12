@@ -1,7 +1,0 @@
-{
-  "place": "none",
-  "title": "CI",
-  "palette": [
-    { "title": "CI", "command": "layout.select", "args": { "stack": "tennis-views", "child": "tennis-ci" }, "words": "ci checks actions workflows runs builds failing merge queue" }
-  ]
-}
