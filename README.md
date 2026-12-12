@@ -38,7 +38,7 @@ To start agents on issues from a fresh worktree, list your repos in `~/.config/h
 - Pick a court with the Hard (NY or MEL), Grass, Clay and Indoor buttons on the scoreboard, or a tennis theme in Settings. After installing, restart Herdr once so it loads the Melbourne theme.
 - Each player wears its space's color, except on grass, where everyone wears white.
 - An agent working with no partner on the other side rallies with a ball machine instead.
-- Click a player, or an agent in the left panel, to jump to that agent; from Post-its, Pull requests or Diffs this brings back the Terminals page.
+- Click a player, or an agent in the left panel, to jump to that agent; from Post-its, Pull requests, Diffs, Worktrees or CI this brings back the Terminals page.
 - Hover over a player to see its model, program, what it's doing, its branch and when it started.
 - Right-click a player, or an agent in the left panel, for its menu: go to it, peek at it, rename it, pin it to the top, split a shell beside it, or close it. A renamed agent shows its new name everywhere; renaming it to nothing goes back to its space's name.
 - Agents in Rally and Challenge show how long they've been in that status in the left panel.
@@ -70,6 +70,25 @@ The DIFFS view shows what each agent changed.
 - Turns are recorded in the background: Herdr snapshots the worktree when the agent starts working and when it goes idle, without touching your index or branches.
 - A Claude Code agent that edits other checkouts (other worktrees or repos) gets a CHECKOUT row: one button per checkout, the most recently edited first and picked for you. Uncommitted and Committed show the picked one, and the agent list shows its branch (with "+N" for the other checkouts).
 - A Claude Code agent's edits to files outside its space show too, in an amber OUTSIDE THIS SPACE list, with the exact changes. Scratch files (in temp folders) and files under `~/.claude` are left out.
+
+## Worktrees
+
+The WORKTREES view lists every checkout of the git repos open in your spaces, grouped by repo, the main checkout first and then the most recently committed.
+
+- Each row shows the folder and branch (click the branch to copy it), uncommitted files, how far it is ahead of and behind `main`, commits not pushed, and its last commit.
+- Its pull request (yours, matched by branch) shows with its state, checks and review. Its Linear issue shows as a chip beside the branch, and with its status and title under it; click either to open it. The issue comes from an ID like `abc-123` in the branch name, else in the PR title, else from the issue the PR is linked to in Linear. A row with none says "No Linear issue".
+- **Open** starts a new space in that folder, or **Go to space** switches to the one already there; **New Claude** starts Claude there. The space's name and its agents show on the row.
+- A row is **Ready to remove** when its PR is merged or closed and nothing is uncommitted, when its remote branch was deleted and nothing is left to push, or when its folder is gone. **Remove** asks first, deletes the folder and, when the PR is merged, the local branch. **Remove N ready** does that for all of them, except those with a space open.
+- Filters: All, In progress, Ready to remove. The search box narrows the list by folder, branch, PR number or title, Linear issue, last commit or space name. The VIEW switch counts the checkouts, and in green the ones ready to remove. Local state refreshes every minute; PRs and Linear every 3 minutes.
+
+## CI
+
+The CI view shows the checks on your open pull requests, failing ones first.
+
+- Each pull request shows its checks' state and how many workflows passed. Failing and running workflows are listed; the ones that passed fold into one line. When a workflow runs more than once on the same commit, the latest run counts, and skipped runs are only counted. If GitHub still shows the PR as failing because of an older failed or cancelled run that a later run replaced, the card says so.
+- A failed workflow opens to its jobs. **Show log** on a failed job shows the lines before the first error and the errors themselves, with Copy and Open job. **Re-run failed jobs** re-runs only those; **Cancel** stops a running run after asking.
+- A pull request in the merge queue shows its position, the estimated time to merge and the queue's own checks.
+- Herdr notifies you when a pull request's checks finish, with the failing workflows. The VIEW switch counts pull requests failing (red), running and passed. Checks refresh every 30 seconds while any are running, else every minute.
 
 ## Resume Claude sessions
 

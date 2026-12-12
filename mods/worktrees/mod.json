@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Worktrees",
+  "palette": [
+    { "title": "Worktrees", "command": "layout.select", "args": { "stack": "tennis-views", "child": "tennis-worktrees" }, "words": "worktrees checkouts branches git remove merged" }
+  ]
+}

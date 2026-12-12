@@ -45,6 +45,8 @@ const LINKS_KEY = "postits.byIssue";
 const VIEW = { stack: "tennis-views", child: "tennis-post-its" };
 const FOCUS_KEY = "postits.focus";
 const GITHUB_KEY = "github.counts";
+const WORKTREES_KEY = "worktrees.counts";
+const CI_KEY = "ci.counts";
 const FRESH_PRS_KEY = "github.fresh";
 const NEW_GREEN = "#3fb950";
 const UNDO_MS = 10000;
@@ -1633,10 +1635,12 @@ export default class PostIts extends View {
   }
 
   switcher(t) {
-    const { stack, terminals, notes, github, changes } = props();
+    const { stack, terminals, notes, github, changes, worktrees, ci } = props();
     const active = this.activeView();
     const open = this.notes.filter((n) => !n.done);
     const githubCounts = shared(GITHUB_KEY);
+    const worktreeCounts = shared(WORKTREES_KEY);
+    const ciCounts = shared(CI_KEY);
     const overdue = open.filter((n) => sectionOf(n) === "overdue").length;
     const urgentCount = open.filter((n) => n.tags?.includes("urgent")).length;
     const shownSpace = spaces().find((sp) => sp.id === focused()?.space);
@@ -1666,6 +1670,15 @@ export default class PostIts extends View {
       { view: changes, items: [
         { key: "changes-icon", tip: "What your agents changed, turn by turn", icon: (size) => svg("mods/workspace-chrome/square-pen.svg").size(size), color: t.foreground, iconOnly: true },
       ] },
+      { view: worktrees, items: [
+        { key: "worktrees-all", tip: "Checkouts of your repos", n: worktreeCounts?.total ?? 0, icon: (size) => svg("mods/workspace-chrome/git-branch.svg").size(size), color: t.foreground },
+        ...((worktreeCounts?.ready ?? 0) > 0 ? [{ key: "worktrees-ready", tip: "Worktrees ready to remove", n: worktreeCounts.ready, icon: (size) => svg("mods/workspace-chrome/archive.svg").size(size), color: "#3fb950" }] : []),
+      ] },
+      { view: ci, items: [
+        ...((ciCounts?.failed ?? 0) > 0 ? [{ key: "ci-failed", tip: "PRs with failing checks", n: ciCounts.failed, icon: (size) => svg("mods/workspace-chrome/x.svg").size(size), color: t.blocked }] : []),
+        { key: "ci-running", tip: "PRs with checks running", n: ciCounts?.running ?? 0, icon: (size) => svg("mods/workspace-chrome/clock.svg").size(size), color: "#d29922" },
+        { key: "ci-passed", tip: "PRs with every check passed", n: ciCounts?.passed ?? 0, icon: (size) => svg("mods/workspace-chrome/check.svg").size(size), color: t.foreground },
+      ] },
     ];
     const number = (item, fg) => div().text_size(12).font_weight(800).text_color(fg).child(String(item.n));
     const renderCounts = (items) => h_flex().gap(9).items_center().children(items.map((item) => {
@@ -1675,7 +1688,7 @@ export default class PostIts extends View {
         : h_flex().id(`count-${item.key}`).gap(4).items_center().tooltip(`${item.n} ${item.tip.toLowerCase()}`)
           .text_color(fg).child(item.icon(13)).child(number(item, fg));
     }));
-    const labels = { [terminals]: "TERMINALS", [notes]: "POST-ITS", ...(github ? { [github]: "PRS" } : {}), ...(changes ? { [changes]: "DIFFS" } : {}) };
+    const labels = { [terminals]: "TERMINALS", [notes]: "POST-ITS", ...(github ? { [github]: "PRS" } : {}), ...(changes ? { [changes]: "DIFFS" } : {}), ...(worktrees ? { [worktrees]: "WORKTREES" } : {}), ...(ci ? { [ci]: "CI" } : {}) };
     this.viewOrder = this.viewOrder ?? JSON.parse(localStorage.getItem("post-its.viewOrder") ?? "[]");
     const order = [...this.viewOrder.filter((child) => labels[child]), ...Object.keys(labels).filter((child) => !this.viewOrder.includes(child))];
     const items = (child) => counts.find((c) => c.view === child).items;
