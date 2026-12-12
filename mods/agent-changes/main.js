@@ -636,7 +636,7 @@ export default class AgentChanges extends View {
     return h_flex().id("agent-changes").size_full().min_h(0).bg(t.background).text_size(13)
       .child(v_flex().w(240).flex_none().h_full().min_h(0).bg(t.chrome).border_r(1).border_color(t.border)
         .child(h_flex().h(44).flex_none().px(14).gap(8).items_center()
-          .child(div().text_size(14).font_weight(700).text_color(t.foreground).child("Code changes"))
+          .child(div().text_size(14).font_weight(700).text_color(t.foreground).child("Diffs"))
           .child(div().text_size(11.5).text_color(t.dim).child(`${list.length} agent${list.length === 1 ? "" : "s"}`)))
         .child(v_flex().id("agent-list").flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(10).gap(2)
           .children(list.map((x) => this.agentRow(x, x.agent.address === item?.agent.address, t)))))

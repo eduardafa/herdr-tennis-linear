@@ -7,6 +7,7 @@ const MENTIONS_MS = 60000;
 const MENTIONS_KEY = "github.mentions";
 const MENTION_REASONS = { mention: "you", team_mention: "your team" };
 const COUNTS_KEY = "github.counts";
+const FRESH_KEY = "github.fresh";
 const VIEW = { stack: "tennis-views", child: "tennis-github" };
 const PR_ICON = "mods/workspace-chrome/git-compare.svg";
 const BRANCH_ICON = "mods/workspace-chrome/git-branch.svg";
@@ -286,6 +287,7 @@ export default class GitHub extends View {
       reviews: people,
       bots: this.data.reviews.length - people,
       mine: this.data.mine.length,
+      ids: [...this.data.mine, ...this.data.reviews.filter((row) => !row.bot)].map((row) => row.id),
       view: VIEW,
     };
     const json = JSON.stringify(value);
@@ -350,17 +352,21 @@ export default class GitHub extends View {
 
   row(row, kind, t) {
     const dot = row.checks ? (row.checks.failed ? RED : row.checks.running ? AMBER : row.checks.total ? GREEN : t.dim) : t.dim;
+    const fresh = (shared(FRESH_KEY) ?? []).includes(row.id);
     const when = kind === "reviews" ? `waiting ${ago(row.askedAt)}` : `updated ${ago(row.updatedAt)} ago`;
     return h_flex().id(`pr-${kind}-${row.id}`).flex_none().w_full().pl(8).pr(14).py(10).gap(10).items_start().rounded(8).cursor_pointer()
       .tooltip(row.draft ? "Draft" : "Ready for review")
       .when(!row.draft, (el) => el.bg(t.background).border_1().border_color(t.border))
       .when(row.draft, (el) => el.border_1().border_dashed().border_color(t.muted).opacity(0.6))
+      .when(fresh, (el) => el.bg(`${GREEN}14`).border_color(`${GREEN}99`))
       .child(div().w(3).flex_none().self_stretch().rounded(2).bg(row.draft ? "#00000000" : GREEN))
       .hover((s) => s.border_color(t.accent))
       .on_click(() => exec("open", [row.url]))
       .child(div().mt(5).size(9).flex_none().rounded(5).bg(dot))
       .child(v_flex().flex_1().min_w(0).gap(4)
         .child(h_flex().gap(8).items_center()
+          .when(fresh, (el) => el.child(div().flex_none().px(6).rounded(4).bg(GREEN).text_color("#0d1117")
+            .text_size(10.5).font_weight(800).child("NEW")))
           .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_weight(600)
             .text_color(row.draft ? t.muted : t.foreground).child(row.title))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(when)))
@@ -529,7 +535,7 @@ export default class GitHub extends View {
     return v_flex().id("github").size_full().min_h(0).bg(t.background).text_size(13)
       .child(h_flex().h(48).flex_none().px(20).gap(10).items_center().text_size(12).text_color(t.dim)
         .child(svg(PR_ICON).size(14).text_color(t.accent))
-        .child(div().text_size(15).font_weight(700).text_color(t.foreground).child("GitHub"))
+        .child(div().text_size(15).font_weight(700).text_color(t.foreground).child("Pull requests"))
         .child(div().flex_1())
         .child(div().child(status))
         .child(div().id("github-refresh").px(8).py(3).rounded(5).cursor_pointer().bg(t.raised).text_color(t.foreground)

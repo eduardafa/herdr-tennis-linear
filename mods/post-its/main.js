@@ -1,7 +1,43 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, CalendarState, TextareaState, Textarea } from "gpui-base";
-import { theme, appHome, readTextFile, writeTextFile, checking, props, layout, run, panes, spaces, focused, exec, notify, setBadge, setShared, shared, nextCommand } from "herdr";
+import { theme, settings, appHome, readTextFile, writeTextFile, checking, props, layout, run, panes, spaces, focused, exec, notify, setBadge, setShared, shared, nextCommand, openOverlay, closeOverlay } from "herdr";
 
+const TAB_BAR_PAD = 12;
+const DRAG_START = 5;
+const CARD_MIN_W = 180;
+const CARD_MAX_W = 560;
+const CARD_MIN_H = 96;
+const CARD_MAX_H = 640;
+const DETAIL_LINES = 8;
+const BULLET = /^\s*(?:[-\u2022](?=\s|[A-Za-z])|\*(?=\s))\s*/;
+const INLINE = /\*\*(?=\S)(.+?)(?<=\S)\*\*(?!\*)|~~(?=\S)(.+?)(?<=\S)~~|(?<![\w*])([*_])(?=[^\s*_])(.+?)(?<=[^\s*_])\3(?![\w*])|`([^`]+)`/g;
+const inlineRuns = (text, style = {}) => {
+  const runs = [];
+  let at = 0;
+  for (const m of text.matchAll(INLINE)) {
+    if (m.index > at) runs.push({ ...style, text: text.slice(at, m.index) });
+    if (m[1] != null) runs.push(...inlineRuns(m[1], { ...style, bold: true }));
+    else if (m[2] != null) runs.push(...inlineRuns(m[2], { ...style, strike: true }));
+    else if (m[4] != null) runs.push(...inlineRuns(m[4], { ...style, italic: true }));
+    else runs.push({ ...style, code: true, text: m[5] });
+    at = m.index + m[0].length;
+  }
+  if (at < text.length) runs.push({ ...style, text: text.slice(at) });
+  return runs;
+};
+const STYLED_FONT = ".AppleSystemUIFont";
+const FORMATS = [
+  { key: "bold", mark: "**", keys: "cmd-shift-b", tip: "Bold (Cmd+Shift+B)" },
+  { key: "italic", mark: "_", keys: "cmd-i", tip: "Italic (Cmd+I)" },
+  { key: "strike", mark: "~~", keys: "cmd-shift-x", tip: "Strikethrough (Cmd+Shift+X)" },
+  { key: "code", mark: "`", keys: "cmd-e", tip: "Code (Cmd+E)" },
+];
+const plain = (text) => inlineRuns(text ?? "").map((run) => run.text).join("");
+const LONG_WORD = /\S{18,}/;
+const formatted = (text) => inlineRuns(text).some((run) => run.bold || run.italic || run.strike || run.code);
+const wrapPieces = (text) => [...text.matchAll(/\S+/g)].flatMap(([word]) => word.split(/(?<=[_/.])(?=.)/).map((piece, i, all) => ({ piece, last: i === all.length - 1 })));
+const TAB_GAP = 4;
+const TAB_DRAG_START = 5;
 const NOTES_FILE = "post-its.json";
 const REMIND_HOURS = [9, 15];
 const REMIND_CHECK_MS = 60000;
@@ -9,6 +45,8 @@ const LINKS_KEY = "postits.byIssue";
 const VIEW = { stack: "tennis-views", child: "tennis-post-its" };
 const FOCUS_KEY = "postits.focus";
 const GITHUB_KEY = "github.counts";
+const FRESH_PRS_KEY = "github.fresh";
+const NEW_GREEN = "#3fb950";
 const UNDO_MS = 10000;
 const REPEATS = [
   { key: null, label: "Never" },
@@ -33,7 +71,7 @@ const REFRESH_ISSUES = `query($ids: [ID!]) { issues(first: 100, filter: { id: { 
 const RELOAD_MS = 3000;
 const RAIL_BELOW_PX = 90;
 const CARD_W = 240;
-const EDIT_W = 300;
+const EDIT_W = 460;
 const NOTE_YELLOW = "#f5c518";
 const PAPER = {
   urgent: { bg: "#ff8a80", ink: "#1a0a08", soft: "#3d1410", late: "#5c0b0b" },
@@ -70,6 +108,9 @@ const SECTIONS = [
 ];
 
 const linearOn = () => props()?.linear !== false;
+const editorRole = () => props()?.role === "editor";
+const EDITED_KEY = "postits.edited";
+const DELETE_KEY = "postits.delete";
 const notesPath = () => `${appHome()}/${NOTES_FILE}`;
 const pad = (n) => String(n).padStart(2, "0");
 const isoDate = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -224,6 +265,10 @@ function createdLabel(note) {
 const tagRank = (note) => (note.tags?.includes("urgent") ? 0 : note.tags?.includes("priority") ? 1 : 2);
 const byUrgency = (a, b) =>
   (a.due ?? "9999").localeCompare(b.due ?? "9999") || tagRank(a) - tagRank(b) || (a.created ?? "").localeCompare(b.created ?? "");
+const byPlace = (a, b) =>
+  (a.rank != null) - (b.rank != null) || (a.rank != null ? a.rank - b.rank : byUrgency(a, b));
+const placeOf = (note) => (note.pinned ? "pinned" : sectionOf(note));
+const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
 export default class PostIts extends View {
   init(_props, cx) {
@@ -250,7 +295,19 @@ export default class PostIts extends View {
     this.edit.on("submit", (_e, cx) => this.stopEditing(cx));
     this.details = TextareaState.new({ placeholder: "Details, links, steps (optional)", rows: 3 });
     this.details.set_auto_grow(3, 10);
-    this.details.on("blur", (_e, cx) => this.saveDetails(cx));
+    this.details.on("blur", (_e, cx) => {
+      if (this.focusedField === this.details) this.focusedField = null;
+      this.saveDetails(cx);
+    });
+    this.draftDetails = TextareaState.new({ placeholder: "Details, links, steps (optional)", rows: 2 });
+    this.draftDetails.set_auto_grow(2, 8);
+    this.activeField = null;
+    this.focusedField = null;
+    for (const field of [this.add, this.edit, this.draftDetails]) {
+      field.on("focus", (_e, cx) => { this.activeField = field; this.focusedField = field; cx.notify(); });
+      field.on("blur", () => { if (this.focusedField === field) this.focusedField = null; });
+    }
+    this.details.on("focus", (_e, cx) => { this.activeField = this.details; this.focusedField = this.details; cx.notify(); });
     this.search = InputState.new({ placeholder: "Search notes" });
     this.search.on("change", (_e, cx) => cx.notify());
     this.filter = { tag: null, color: null, linked: false };
@@ -273,9 +330,20 @@ export default class PostIts extends View {
     this.loadingIssues = false;
     this.reload(cx);
     cx.timer.every(RELOAD_MS, (cx) => this.reload(cx));
-    if (!checking() && props()?.role !== "switch") {
+    if (!checking() && !props()?.role) {
       this.seenFocus = shared(FOCUS_KEY);
+      this.seenEdit = shared(EDITED_KEY);
+      this.seenDelete = shared(DELETE_KEY)?.at;
       cx.timer.every(300, (cx) => {
+        if (shared(EDITED_KEY) !== this.seenEdit) {
+          this.seenEdit = shared(EDITED_KEY);
+          this.reload(cx);
+        }
+        const asking = shared(DELETE_KEY);
+        if (asking?.at && asking.at !== this.seenDelete) {
+          this.seenDelete = asking.at;
+          this.askDelete({ id: asking.id }, cx);
+        }
         const asked = shared(FOCUS_KEY);
         if (asked !== this.seenFocus) {
           this.seenFocus = asked;
@@ -300,6 +368,7 @@ export default class PostIts extends View {
       });
       cx.timer.every(ISSUE_REFRESH_MS, (cx) => this.refreshIssues(cx));
       cx.timer.every(REMIND_CHECK_MS, () => this.remind());
+      cx.timer.every(1000, (cx) => this.trackPrs(cx));
       cx.spawn(async (cx) => {
         for (;;) {
           const command = await nextCommand();
@@ -329,6 +398,11 @@ export default class PostIts extends View {
         this.tagLibrary = doc.tags;
         this.publish();
         if (firstLoad) this.remind();
+        if (firstLoad && editorRole()) {
+          const note = this.notes.find((n) => n.id === props().note);
+          if (note) this.startEditing(note, cx);
+          else closeOverlay(props().overlay);
+        }
         this.error = null;
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -354,6 +428,7 @@ export default class PostIts extends View {
     );
     cx.spawn(async (cx) => {
       await this.writes;
+      if (editorRole()) setShared(EDITED_KEY, Date.now());
       cx.notify();
     });
   }
@@ -382,7 +457,7 @@ export default class PostIts extends View {
     const issues = {};
     for (const note of this.notes) {
       if (note.done || !note.issue?.identifier) continue;
-      (issues[note.issue.identifier] ??= []).push({ text: note.text, due: note.due ?? null, urgent: Boolean(note.tags?.includes("urgent")) });
+      (issues[note.issue.identifier] ??= []).push({ text: plain(note.text), due: note.due ?? null, urgent: Boolean(note.tags?.includes("urgent")) });
     }
     const value = { view: VIEW, issues };
     const json = JSON.stringify(value);
@@ -416,7 +491,7 @@ export default class PostIts extends View {
     if (overdue.length) parts.push(`${overdue.length} overdue`);
     notify({
       title: `Post-its: ${parts.join(", ")}`,
-      body: [...overdue, ...dueToday].slice(0, 3).map((n) => n.text).join("; "),
+      body: [...overdue, ...dueToday].slice(0, 3).map((n) => plain(n.text)).join("; "),
       level: overdue.length ? "warning" : "info",
       action: { name: "layout.select", args: VIEW },
     });
@@ -430,13 +505,18 @@ export default class PostIts extends View {
     const { text, tags, due } = parseQuick(this.add.value());
     if (!text) return;
     const draft = this.draft;
+    const details = this.draftDetails.value().replace(/\s+$/, "");
     const note = {
-      id: newId(), text, due: due ?? draft.due, tags: [...new Set([...draft.tags, ...tags])],
+      id: newId(), text, ...(details ? { details } : {}), due: due ?? draft.due, tags: [...new Set([...draft.tags, ...tags])],
       issue: draft.issue, color: draft.color, repeat: draft.repeat ?? null, done: false, created: today(), createdAt: Date.now(),
     };
     this.add.set_value("");
+    this.draftDetails.set_value("");
     this.draft = emptyDraft();
     this.draftCalendarOpen = false;
+    this.managingTags = false;
+    this.composerOpen = false;
+    localStorage.setItem("post-its.composerOpen", "false");
     if (this.picker?.target === "draft") this.picker = null;
     this.change(cx, (notes) => [...notes, note]);
     if (!note.issue) this.linkMentioned(note, cx);
@@ -550,9 +630,9 @@ export default class PostIts extends View {
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .child(h_flex().gap(6).items_center()
         .child(svg(LINEAR_ICON).size(12).text_color(LINEAR_PURPLE))
-        .child(div().id("issue-search").flex_1().min_w(0).h(28).px(8).flex().items_center().rounded(5).bg("#ffffff")
-          .border_1().border_color(INK_WASH_HOVER).cursor_text()
-          .child(Input.new(this.issueInput).h_full().w_full().text_size(12).text_color(INK)))
+        .child(div().id("issue-search").flex_1().min_w(0).h(28).px(8).flex().items_center().rounded(5).bg(t.background)
+          .border_1().border_color(t.input).cursor_text()
+          .child(Input.new(this.issueInput).h_full().w_full().text_size(12).text_color(t.foreground)))
         .child(div().id("issue-cancel").px(8).py(3).rounded(5).cursor_pointer().text_size(11.5).bg(INK_WASH)
           .hover((s) => s.bg(INK_WASH_HOVER))
           .on_click((_e, cx) => { cx.stop_propagation(); this.picker = null; cx.notify(); })
@@ -648,7 +728,7 @@ export default class PostIts extends View {
     cx.notify();
     const input = {
       teamId: team.id,
-      title: note.text,
+      title: plain(note.text),
       assigneeId: this.viewerId,
       priority: note.tags?.includes("urgent") ? 1 : note.tags?.includes("priority") ? 2 : 0,
       ...(note.details ? { description: note.details } : {}),
@@ -687,7 +767,7 @@ export default class PostIts extends View {
       .child(text);
     return v_flex().id(`create-${note.id}`).p(8).gap(6).rounded(6).bg(FIELD).border_1().border_color(INK_WASH_HOVER).text_color(INK)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .child(div().whitespace_normal().text_size(11.5).child(`New issue "${note.text}", assigned to you${note.due ? `, due ${note.due}` : ""}. Pick its team:`))
+      .child(div().whitespace_normal().text_size(11.5).child(`New issue "${plain(note.text)}", assigned to you${note.due ? `, due ${note.due}` : ""}. Pick its team:`))
       .when(!this.teams && !this.createError, (el) => el.child(div().text_size(11.5).text_color(INK_SOFT).child("Loading teams...")))
       .when(teams.length > 0, (el) => el.child(h_flex().gap(4).flex_wrap().children(teams.map(pill))))
       .when(Boolean(this.createError), (el) => el.child(div().text_size(11.5).text_color(LATE_INK).child(this.createError)))
@@ -702,6 +782,7 @@ export default class PostIts extends View {
     this.confirming = null;
     this.edit.set_value(note.text);
     this.details.set_value(note.details ?? "");
+    this.details.set_auto_grow(3, note.size ? Math.max(10, Math.round(note.size.h / 30)) : 10);
     this.creating = null;
     if (this.picker && this.picker.target !== "draft") this.picker = null;
     const due = note.due ?? today();
@@ -744,6 +825,18 @@ export default class PostIts extends View {
     this.edit.blur();
     this.handle.focus();
     cx.notify();
+    if (editorRole()) {
+      cx.spawn(async () => {
+        await this.writes;
+        setShared(EDITED_KEY, Date.now());
+        closeOverlay(props().overlay);
+      });
+    }
+  }
+
+  openEditor(note) {
+    openOverlay({ mod: "post-its", kind: "dialog", modal: true, frame: "none", width: 1, height: 1,
+      props: { role: "editor", note: note.id, linear: props()?.linear } });
   }
 
   customTags() {
@@ -818,9 +911,9 @@ export default class PostIts extends View {
         .child(div().flex_1().text_size(12).font_weight(800).child(this.renamingTag ? `Rename #${this.renamingTag}` : "Your tags"))
         .child(button("tags-close", "Close", false, (cx) => { this.managingTags = false; this.renamingTag = null; cx.notify(); })))
       .child(h_flex().gap(6).items_center()
-        .child(div().id("tag-name").flex_1().min_w(0).h(28).px(8).flex().items_center().rounded(5).bg("#ffffff")
-          .border_1().border_color(INK_WASH_HOVER).cursor_text()
-          .child(Input.new(this.tagInput).h_full().w_full().text_size(12).text_color(INK)))
+        .child(div().id("tag-name").flex_1().min_w(0).h(28).px(8).flex().items_center().rounded(5).bg(t.background)
+          .border_1().border_color(t.input).cursor_text()
+          .child(Input.new(this.tagInput).h_full().w_full().text_size(12).text_color(t.foreground)))
         .child(button("tag-save", this.renamingTag ? "Save" : "Add tag", false, (cx) => this.saveTag(cx)))
         .when(Boolean(this.renamingTag), (el) => el.child(button("tag-rename-cancel", "Cancel", false, (cx) => {
           this.renamingTag = null;
@@ -870,7 +963,67 @@ export default class PostIts extends View {
     if (!note) return;
     if (this.editing === id) this.editing = null;
     this.change(cx, (notes) => notes.filter((n) => n.id !== id));
-    this.offerUndo(`Deleted "${note.text}"`, (doc) => ({ ...doc, notes: doc.notes.some((n) => n.id === id) ? doc.notes : [...doc.notes, note] }), cx);
+    this.offerUndo(`Deleted "${plain(note.text)}"`, (doc) => ({ ...doc, notes: doc.notes.some((n) => n.id === id) ? doc.notes : [...doc.notes, note] }), cx);
+  }
+
+  askDelete(target, cx) {
+    if (editorRole()) {
+      setShared(DELETE_KEY, { ...target, at: Date.now() });
+      this.stopEditing(cx);
+      return;
+    }
+    this.deleting = target;
+    cx.notify();
+  }
+
+  confirmDelete(cx) {
+    const target = this.deleting;
+    this.deleting = null;
+    if (target?.id) this.remove(target.id, cx);
+    else if (target?.done) this.clearDone(cx);
+    else cx.notify();
+  }
+
+  editorRoot(t) {
+    const note = this.notes.find((n) => n.id === this.editing);
+    return h_flex().id("post-its-editor").size_full().p(24).bg("#00000080").items_center().justify_center().text_size(13).track_focus(this.handle)
+      .on_size_change((size, cx) => { this.height = size.height / (Number(settings().zoom) || 1); cx.notify(); })
+      .on_key_down((e, cx) => {
+        const format = this.focusedField && FORMATS.find((f) => f.keys === e.keystroke);
+        if (format) { cx.stop_propagation(); this.toggleMark(this.focusedField, format.mark, cx); return; }
+        if (e.key !== "escape") return;
+        cx.stop_propagation();
+        if (this.picker) { this.picker = null; cx.notify(); }
+        else if (this.creating) { this.creating = null; cx.notify(); }
+        else this.stopEditing(cx);
+      })
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => this.stopEditing(cx))
+      .when(Boolean(note), (el) => el.child(this.editor(note, t)));
+  }
+
+  deleteDialog(t) {
+    const target = this.deleting;
+    const note = target.id && this.notes.find((n) => n.id === target.id);
+    const count = this.notes.filter((n) => n.done).length;
+    const title = note ? "Delete this post-it?" : `Delete ${count} done post-it${count === 1 ? "" : "s"}?`;
+    const button = (id, text, danger, onClick) => div().id(id).px(12).py(5).rounded(6).cursor_pointer().text_size(12).font_weight(600)
+      .bg(danger ? BADGE.urgent : t.hover).text_color(danger ? "#ffffff" : t.foreground)
+      .hover((s) => s.bg(danger ? LATE_INK : t.border))
+      .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+      .child(text);
+    return h_flex().id("delete-confirm").absolute().top(0).left(0).right(0).bottom(0).items_center().justify_center().bg("#00000080")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { this.deleting = null; cx.notify(); })
+      .child(v_flex().id("delete-confirm-card").w(340).max_w_full().p(16).gap(10).rounded(10).bg(t.raised).border_1().border_color(t.border).shadow_lg()
+        .on_click((_e, cx) => cx.stop_propagation())
+        .child(div().text_size(14).font_weight(700).text_color(t.foreground).child(title))
+        .when(Boolean(note), (el) => el.child(div().px(10).py(6).rounded(6).bg(this.noteColor(note)).text_size(12.5).text_color(this.paper(note).ink)
+          .truncate().child(plain(note.text))))
+        .child(div().text_size(12).text_color(t.dim).child("You can undo it for 10 seconds afterwards."))
+        .child(h_flex().gap(8).justify_end()
+          .child(button("delete-cancel", "Cancel", false, (cx) => { this.deleting = null; cx.notify(); }))
+          .child(button("delete-ok", "Delete", true, (cx) => this.confirmDelete(cx)))));
   }
 
   clearDone(cx) {
@@ -939,25 +1092,230 @@ export default class PostIts extends View {
       .child(svg("mods/workspace-chrome/pin.svg").size(12));
   }
 
+  detailLines(note, t, ink) {
+    const lines = note.details.split("\n").map((line) => line.trimEnd()).filter((line) => line.trim());
+    const shown = note.size ? lines : lines.slice(0, DETAIL_LINES);
+    return v_flex().gap(1).text_size(11.5).text_color(note.done ? t.muted : ink.soft)
+      .children(shown.map((line) => {
+        const text = line.replace(BULLET, "");
+        const body = formatted(text)
+          ? this.richText(text, t, 3)
+          : LONG_WORD.test(text)
+          ? h_flex().flex_1().min_w(0).flex_wrap().children(wrapPieces(text).map(({ piece, last }) => div().max_w_full().whitespace_normal().when(last, (el) => el.mr(3)).child(piece)))
+          : div().flex_1().min_w(0).whitespace_normal().child(text);
+        const struck = body.when(note.done, (el) => el.line_through());
+        return BULLET.test(line) ? h_flex().gap(5).items_start().child(div().flex_none().child("•")).child(struck) : struck;
+      }))
+      .when(lines.length > shown.length, (el) => el.child(div().text_size(10.5).font_weight(700).child(`+${lines.length - shown.length} more`)));
+  }
+
+  toggleMark(field, mark, cx) {
+    const value = field.value();
+    const range = field.selected_range();
+    let start = Math.min(range.start, range.end);
+    let end = Math.max(range.start, range.end);
+    const n = mark.length;
+    const selected = value.slice(start, end);
+    if (start >= n && value.slice(start - n, start) === mark && value.slice(end, end + n) === mark) {
+      field.set_selected_range({ start: start - n, end: end + n });
+      field.replace(selected);
+      field.set_selected_range({ start: start - n, end: end - n });
+    } else if (selected.length > 2 * n && selected.startsWith(mark) && selected.endsWith(mark)) {
+      field.replace(selected.slice(n, -n));
+      field.set_selected_range({ start, end: end - 2 * n });
+    } else {
+      while (start < end && /\s/.test(value[start])) start += 1;
+      while (end > start && /\s/.test(value[end - 1])) end -= 1;
+      field.set_selected_range({ start, end });
+      field.replace(`${mark}${value.slice(start, end)}${mark}`);
+      field.set_selected_range({ start: start + n, end: end + n });
+    }
+    field.focus();
+    cx.notify();
+  }
+
+  toggleBullets(field, cx) {
+    const value = field.value();
+    const range = field.selected_range();
+    const start = value.lastIndexOf("\n", Math.min(range.start, range.end) - 1) + 1;
+    const stop = value.indexOf("\n", Math.max(range.start, range.end));
+    const end = stop === -1 ? value.length : stop;
+    const lines = value.slice(start, end).split("\n");
+    const bulleted = lines.every((line) => !line.trim() || BULLET.test(line));
+    const block = lines.map((line) => (!line.trim() ? line : bulleted ? line.replace(BULLET, "") : `- ${line}`)).join("\n");
+    field.set_selected_range({ start, end });
+    field.replace(block);
+    field.set_selected_range({ start, end: start + block.length });
+    field.focus();
+    cx.notify();
+  }
+
+  formatBar(id, fields, colors) {
+    const field = fields.includes(this.activeField) ? this.activeField : fields.at(-1);
+    const multiline = field === this.details || field === this.draftDetails;
+    const tool = (key, tip, glyph, onClick) => div().id(`${id}-${key}`).h(22).min_w(24).px(5).flex().items_center().justify_center()
+      .rounded(4).cursor_pointer().border_1().border_color(colors.line).text_size(12).text_color(colors.fg)
+      .hover((s) => s.bg(colors.hover))
+      .tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+      .child(glyph);
+    const glyphs = {
+      bold: div().font_family(STYLED_FONT).font_weight(800).child("B"),
+      italic: div().font_family(STYLED_FONT).italic().child("I"),
+      strike: div().line_through().font_weight(600).child("S"),
+      code: div().font_family(settings().font_family ?? "JetBrains Mono").text_size(11).child("</>"),
+    };
+    return h_flex().gap(3).items_center().flex_wrap()
+      .children(FORMATS.map((f) => tool(f.key, f.tip, glyphs[f.key], (cx) => this.toggleMark(field, f.mark, cx))))
+      .when(multiline, (el) => el.child(tool("bullets", "Bulleted list", div().font_weight(800).child("\u2022 \u2014"), (cx) => this.toggleBullets(field, cx))))
+      .child(div().ml(4).text_size(10.5).text_color(colors.dim).child(multiline ? "Formats the details" : "Formats the text"));
+  }
+
+  richText(text, t, space) {
+    const words = [[]];
+    for (const run of inlineRuns(text)) {
+      run.text.split(/(\s+)/).forEach((part, i) => {
+        if (i % 2) words.push([]);
+        else if (part) words.at(-1).push({ ...run, text: part });
+      });
+    }
+    const piece = (run, text) => div().max_w_full().whitespace_normal()
+      .when(Boolean(run.bold || run.italic) && !run.code, (el) => el.font_family(STYLED_FONT))
+      .when(Boolean(run.bold), (el) => el.font_weight(700))
+      .when(Boolean(run.italic), (el) => el.italic())
+      .when(Boolean(run.strike), (el) => el.line_through())
+      .when(Boolean(run.code), (el) => el.px(3).rounded(3).bg("#0000001a").font_family(settings().font_family ?? "JetBrains Mono"))
+      .child(text);
+    return h_flex().flex_1().min_w(0).flex_wrap().items_baseline()
+      .children(words.filter((word) => word.length).map((word, i, all) => h_flex().max_w_full().flex_wrap().items_baseline()
+        .when(i < all.length - 1, (el) => el.mr(space))
+        .children(word.flatMap((run) => (LONG_WORD.test(run.text) ? wrapPieces(run.text).map(({ piece: p }) => p) : [run.text]).map((p) => piece(run, p))))));
+  }
+
+  sizeOf(note) {
+    const live = this.resizing?.id === note.id && this.resizing.w ? this.resizing : null;
+    return live ? { w: live.w, h: live.h } : note.size ?? null;
+  }
+
+  pressCard(note, e, cx) {
+    this.cardDragged = false;
+    if (note.done) return;
+    this.noteDrag = { id: note.id, x: e.position.x, y: e.position.y, moved: false };
+    cx.notify();
+  }
+
+  pressGrip(note, e, cx) {
+    cx.stop_propagation();
+    this.cardDragged = false;
+    if (e.click_count >= 2) {
+      this.resizing = null;
+      this.update(note.id, { size: null }, cx);
+      return;
+    }
+    const box = this.cardBoxes?.[note.id] ?? { width: CARD_W, height: CARD_MIN_H };
+    this.resizing = { id: note.id, x: e.position.x, y: e.position.y, startW: box.width, startH: box.height, w: null, h: null };
+    cx.notify();
+  }
+
+  moveOnBoard(e, cx) {
+    if (!this.resizing && !this.noteDrag) return;
+    if (e.pressed_button !== "left") { this.releaseOnBoard(cx); return; }
+    if (this.resizing) {
+      const r = this.resizing;
+      r.w = Math.round(clamp(r.startW + e.position.x - r.x, CARD_MIN_W, CARD_MAX_W));
+      r.h = Math.round(clamp(r.startH + e.position.y - r.y, CARD_MIN_H, CARD_MAX_H));
+      cx.notify();
+      return;
+    }
+    const drag = this.noteDrag;
+    if (!drag.moved && Math.hypot(e.position.x - drag.x, e.position.y - drag.y) < DRAG_START) return;
+    drag.moved = true;
+    cx.notify();
+  }
+
+  releaseOnBoard(cx) {
+    const resizing = this.resizing;
+    const drag = this.noteDrag;
+    this.resizing = null;
+    this.noteDrag = null;
+    if (resizing?.w) {
+      this.cardDragged = true;
+      this.update(resizing.id, { size: { w: resizing.w, h: resizing.h } }, cx);
+      return;
+    }
+    if (drag?.moved) {
+      this.cardDragged = true;
+      this.dropNote(drag.id, cx);
+    }
+    cx.notify();
+  }
+
+  dropNote(id, cx) {
+    const note = this.notes.find((n) => n.id === id);
+    const over = this.overCard && this.overCard.id !== id ? this.overCard : null;
+    const to = over?.section ?? this.overSection;
+    if (!note || !to) return;
+    const from = placeOf(note);
+    if (to !== from && to !== "pinned" && sectionOf(note) !== to) {
+      notify({ title: "Change its due date to move it there", body: "Date sections follow each post-it's due date.", level: "info", timeout: 3000 });
+      return;
+    }
+    const pinned = to === "pinned";
+    const members = this.notes.filter((n) => !n.done && n.id !== id && placeOf(n) === to).sort(byPlace);
+    const at = over ? members.findIndex((n) => n.id === over.id) : -1;
+    members.splice(at < 0 ? members.length : at + (over.after ? 1 : 0), 0, note);
+    const ranks = new Map(members.map((n, i) => [n.id, i]));
+    this.change(cx, (notes) => notes.map((n) => (ranks.has(n.id) ? { ...n, rank: ranks.get(n.id), ...(n.id === id ? { pinned } : {}) } : n)));
+  }
+
+  grip(note, ink) {
+    return div().id(`grip-${note.id}`).absolute().bottom(0).right(0).size(16).cursor_nwse_resize()
+      .tooltip("Drag to resize, double-click to reset")
+      .on_mouse_down("left", (e, cx) => this.pressGrip(note, e, cx))
+      .on_click((_e, cx) => cx.stop_propagation())
+      .child(div().absolute().bottom(4).right(4).size(7).border_r(2).border_b(2).border_color(`${ink.soft}99`).rounded_br(2));
+  }
+
   card(note, t) {
-    if (this.editing === note.id) return this.editor(note, t);
     const color = this.noteColor(note);
     const section = note.due ? sectionOf(note) : null;
     const ink = this.paper(note);
     const dueColor = note.done ? t.muted : section === "overdue" ? ink.late : ink.soft;
-    return h_flex().id(`note-${note.id}`).flex_none().relative().w(CARD_W).min_h(96).pl(10).pr(note.done ? 12 : 28).py(10).gap(8).items_start().rounded(6)
+    const size = this.sizeOf(note);
+    const drag = this.noteDrag?.moved ? this.noteDrag : null;
+    const over = drag && this.overCard?.id === note.id && drag.id !== note.id ? this.overCard : null;
+    this.cardBoxes = this.cardBoxes ?? {};
+    return h_flex().id(`note-${note.id}`).flex_none().relative().w(size?.w ?? CARD_W).min_h(CARD_MIN_H).pl(10).pr(note.done ? 12 : 28).py(10).gap(8).items_start().rounded(6)
+      .when(Boolean(size), (el) => el.h(size.h))
       .bg(note.done ? tint(color, "1f") : color).border_1().border_color(note.done ? tint(color, "40") : "#00000026")
       .when(!note.done, (el) => el.shadow_md())
+      .when(drag?.id === note.id, (el) => el.opacity(0.45))
       .cursor_pointer().hover((s) => s.border_color(note.done ? tint(color, "66") : ink.soft))
-      .on_click((_e, cx) => this.startEditing(note, cx))
+      .on_size_change((box) => { this.cardBoxes[note.id] = box; })
+      .on_hover((hovered, cx) => {
+        if (hovered) this.overCard = { id: note.id, section: placeOf(note), after: this.overCard?.id === note.id ? this.overCard.after : false };
+        else if (this.overCard?.id === note.id) this.overCard = null;
+        this.hoverCard = hovered ? note.id : this.hoverCard === note.id ? null : this.hoverCard;
+        cx.notify();
+      })
+      .on_mouse_move((e, cx) => {
+        const after = e.local_position.x > (this.cardBoxes[note.id]?.width ?? CARD_W) / 2;
+        if (this.overCard?.id === note.id && this.overCard.after !== after) { this.overCard.after = after; if (this.noteDrag?.moved) cx.notify(); }
+      })
+      .on_mouse_down("left", (e, cx) => this.pressCard(note, e, cx))
+      .on_click((_e, cx) => {
+        if (this.cardDragged) { this.cardDragged = false; return; }
+        this.openEditor(note);
+      })
+      .when(Boolean(over), (el) => el.child(div().absolute().top(0).bottom(0).w(3).rounded(2).bg(t.accent).when(over.after, (b) => b.right(-7)).when(!over.after, (b) => b.left(-7))))
       .when(!note.done, (el) => el.child(this.pinButton(note, ink)))
       .child(this.checkbox(note, t))
-      .child(v_flex().flex_1().min_w(0).gap(3)
+      .child(this.clipped(note, size, v_flex().flex_none().w_full().gap(3)
         .child(div().whitespace_normal().text_size(13.5).font_weight(500).text_color(note.done ? t.muted : ink.ink)
           .when(note.done, (el) => el.line_through())
-          .child(note.text))
-        .when(Boolean(note.details), (el) => el.child(div().whitespace_normal().text_size(11.5).text_color(note.done ? t.muted : ink.soft)
-          .child(note.details.length > 220 ? `${note.details.slice(0, 220).trimEnd()}...` : note.details)))
+          .child(formatted(note.text) ? this.richText(note.text, t, 4) : note.text))
+        .when(Boolean(note.details), (el) => el.child(this.detailLines(note, t, ink)))
         .when(Boolean(note.due) || Boolean(note.tags?.length) || Boolean(note.issue) || Boolean(note.repeat), (el) => el.child(h_flex().gap(5).flex_wrap().items_center().text_size(10.5)
           .when(Boolean(note.due) && !note.done, (el) => el.child(div().flex_none().font_weight(section === "overdue" ? 800 : 700).text_color(dueColor).child(dueLabel(note.due))))
           .when(Boolean(note.repeat) && !note.done, (el) => el.child(div().flex_none().px(5).rounded(4).bg(INK_WASH).text_size(10).font_weight(700)
@@ -965,7 +1323,27 @@ export default class PostIts extends View {
           .children((note.tags ?? []).map((name) => this.tagBadge(name, t, note.id)))
           .when(Boolean(note.issue), (el) => el.child(this.issueChip(note, t)))))
         .when(Boolean(note.created), (el) => el.child(div().mt(1).text_size(10).text_color(note.done ? t.dim : `${ink.soft}b3`)
-          .child(`Created ${createdLabel(note)}`))));
+          .child(`Created ${createdLabel(note)}`)))))
+      .when(Boolean(size) && this.overflowing?.has(note.id), (el) => el.child(h_flex().absolute().left(0).right(0).bottom(0).h(30).pl(36).items_center().rounded_b(6)
+        .bg(note.done ? tint(color, "1f") : color).text_size(11).font_weight(700).text_color(note.done ? t.muted : ink.soft)
+        .tooltip("Click to see all, or drag the corner to make it bigger").child("... more")))
+      .when(!note.done && (this.hoverCard === note.id || this.resizing?.id === note.id), (el) => el.child(this.grip(note, ink)));
+  }
+
+  clipped(note, size, content) {
+    if (!size) return content.flex_1().min_w(0);
+    this.overflowing = this.overflowing ?? new Set();
+    this.clipHeights = this.clipHeights ?? {};
+    this.contentHeights = this.contentHeights ?? {};
+    const check = (cx) => {
+      const over = (this.contentHeights[note.id] ?? 0) > (this.clipHeights[note.id] ?? Infinity) + 1;
+      if (over === this.overflowing.has(note.id)) return;
+      if (over) this.overflowing.add(note.id); else this.overflowing.delete(note.id);
+      cx.notify();
+    };
+    return v_flex().id(`clip-${note.id}`).flex_1().min_w(0).h_full().overflow_hidden()
+      .on_size_change((box, cx) => { this.clipHeights[note.id] = box.height; check(cx); })
+      .child(content.id(`content-${note.id}`).on_size_change((box, cx) => { this.contentHeights[note.id] = box.height; check(cx); }));
   }
 
   swatches(idPrefix, selected, locked, ring, onPick, fallback = "yellow") {
@@ -1046,13 +1424,17 @@ export default class PostIts extends View {
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
       .child(text);
-    return v_flex().id(`edit-${note.id}`).flex_none().w(EDIT_W).p(10).gap(7).rounded(6)
-      .on_mouse_down_out((_e, cx) => { if (this.editing === note.id) this.stopEditing(cx); })
-      .bg(color).border_1().border_color(ink.soft).text_color(ink.ink).shadow_lg()
-      .child(div().id(`edit-text-${note.id}`).h(30).px(8).flex().items_center().rounded(6).bg(FIELD)
-        .border_1().border_color(INK_WASH_HOVER).cursor_text()
+    const room = Math.max(240, (this.height ?? 700) - 48);
+    const fits = this.editorHeight ? Math.min(this.editorHeight + 2, room) : room;
+    const body = v_flex().id(`edit-body-${note.id}`).flex_none().w_full().p(12).gap(7)
+      .on_size_change((size, cx) => {
+        const height = size.height / (Number(settings().zoom) || 1);
+        if (Math.abs(height - (this.editorHeight ?? 0)) > 1) { this.editorHeight = height; cx.notify(); }
+      })
+      .child(div().id(`edit-text-${note.id}`).h(30).px(8).flex().items_center().rounded(6).bg(t.background)
+        .border_1().border_color(t.input).cursor_text()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(Input.new(this.edit).h_full().w_full().text_size(12.5).text_color(INK)))
+        .child(Input.new(this.edit).h_full().w_full().text_size(12.5).text_color(t.foreground)))
       .child(label(tagColored(note.tags) ? "COLOUR (SET BY TAG)" : "COLOUR"))
       .child(this.swatches(`color-${note.id}`, note.color, tagColored(note.tags), ink.ink, (key, cx) => this.update(note.id, { color: key }, cx)))
       .child(label("TAGS"))
@@ -1062,9 +1444,10 @@ export default class PostIts extends View {
         .children(custom.map((name) => this.chip(`tag-${name}-${note.id}`, `#${name}`, INK_SOFT, Boolean(note.tags?.includes(name)), t,
           (cx) => this.toggleTag(note, name, cx)))))
       .child(label("DETAILS"))
-      .child(div().id(`edit-details-${note.id}`).px(8).py(6).rounded(6).bg(FIELD).border_1().border_color(INK_WASH_HOVER).cursor_text()
+      .child(this.formatBar(`format-${note.id}`, [this.edit, this.details], { fg: ink.ink, dim: ink.soft, line: INK_WASH_HOVER, hover: INK_WASH }))
+      .child(div().id(`edit-details-${note.id}`).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input).cursor_text()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(Textarea.new(this.details).w_full().text_size(12).text_color(INK)))
+        .child(Textarea.new(this.details).w_full().text_size(12).text_color(t.foreground)))
       .when(linearOn(), (el) => el.child(this.issueEditor(note, t, label, action)))
       .child(label("REPEAT"))
       .child(h_flex().gap(4).flex_wrap().children(REPEATS.map((r) => this.chip(`repeat-${r.key ?? "never"}-${note.id}`, r.label, NOTE_YELLOW,
@@ -1075,14 +1458,22 @@ export default class PostIts extends View {
       .child(h_flex().gap(6).items_center()
         .child(action(`edit-done-${note.id}`, note.done ? "Not done" : "Done", false, (cx) => this.toggleDone(note, cx)))
         .when(!note.done, (el) => el.child(action(`edit-pin-${note.id}`, note.pinned ? "Unpin" : "Pin", false, (cx) => this.update(note.id, { pinned: !note.pinned }, cx))))
-        .child(action(`edit-delete-${note.id}`, "Delete", true, (cx) => this.remove(note.id, cx)))
+        .child(action(`edit-delete-${note.id}`, "Delete", true, (cx) => this.askDelete({ id: note.id }, cx)))
         .child(div().flex_1())
         .child(action(`edit-close-${note.id}`, "Close", false, (cx) => this.stopEditing(cx))));
+    return v_flex().id(`edit-${note.id}`).flex_none().w(Math.max(EDIT_W, note.size?.w ?? 0)).max_w_full().h(fits).overflow_y_scrollbar().rounded(8)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => cx.stop_propagation())
+      .bg(color).border_1().border_color(ink.soft).text_color(ink.ink).shadow_lg()
+      .child(body);
   }
 
   section(key, title, notes, t) {
     const color = key === "pinned" ? t.accent : key === "overdue" ? t.blocked : key === "today" ? NOTE_YELLOW : t.dim;
-    return v_flex().flex_none()
+    const target = this.noteDrag?.moved && !this.overCard && this.overSection === key;
+    return v_flex().id(`section-${key}`).flex_none().rounded(8)
+      .on_hover((hovered) => { if (hovered) this.overSection = key; else if (this.overSection === key) this.overSection = null; })
+      .when(target, (el) => el.bg(t.hover))
       .child(h_flex().mt(18).mb(8).gap(6).items_center()
         .child(div().text_size(10.5).font_weight(800).text_color(color).child(title))
         .child(div().text_size(10.5).text_color(t.dim).child(String(notes.length))))
@@ -1108,7 +1499,7 @@ export default class PostIts extends View {
           .text_color(t.dim)
           .hover((s) => s.bg(t.hover))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => { cx.stop_propagation(); this.clearDone(cx); })
+          .on_click((_e, cx) => { cx.stop_propagation(); this.askDelete({ done: true }, cx); })
           .child("Clear"))))
       .when(this.showDone, (el) => el.child(this.wall(done, t)));
   }
@@ -1124,7 +1515,7 @@ export default class PostIts extends View {
     if (linked && !note.issue) return false;
     const query = this.search.value().trim().toLowerCase();
     if (!query) return true;
-    const haystack = [note.text, note.details, ...(note.tags ?? []), note.issue?.identifier, note.issue?.title].filter(Boolean).join(" ").toLowerCase();
+    const haystack = [plain(note.text), plain(note.details), note.text, note.details, ...(note.tags ?? []), note.issue?.identifier, note.issue?.title].filter(Boolean).join(" ").toLowerCase();
     return query.split(/\s+/).every((word) => haystack.includes(word));
   }
 
@@ -1167,7 +1558,7 @@ export default class PostIts extends View {
     if (!this.loaded) return div().px(20).py(14).text_size(12.5).text_color(t.dim).child("Loading...");
     const all = this.notes;
     const visible = all.filter((n) => this.matches(n));
-    const open = visible.filter((n) => !n.done).sort(byUrgency);
+    const open = visible.filter((n) => !n.done).sort(byPlace);
     const done = visible.filter((n) => n.done).sort((a, b) => (b.doneAt ?? "").localeCompare(a.doneAt ?? ""));
     if (!all.length) {
       return v_flex().px(20).py(14).gap(4).text_size(12.5).text_color(t.dim)
@@ -1177,7 +1568,10 @@ export default class PostIts extends View {
       return div().px(20).py(14).text_size(12.5).text_color(t.dim).child("No notes match these filters.");
     }
     const pinned = open.filter((n) => n.pinned);
-    return v_flex().pb(20).child(v_flex().px(20)
+    return v_flex().id("post-its-board").pb(20)
+      .on_window_mouse_move((e, cx) => this.moveOnBoard(e, cx))
+      .on_window_mouse_up("left", (_e, cx) => this.releaseOnBoard(cx))
+      .child(v_flex().px(20)
       .when(pinned.length > 0, (el) => el.child(this.section("pinned", "PINNED", pinned, t)))
       .children(SECTIONS.map((s) => [s, open.filter((n) => !n.pinned && sectionOf(n) === s.key)])
         .filter(([, notes]) => notes.length)
@@ -1199,6 +1593,30 @@ export default class PostIts extends View {
       .child(div().text_size(11.5).font_weight(700).text_color(t.foreground).child(String(open.length)))
       .when(overdue > 0, (el) => el.child(count(overdue, t.blocked, "Overdue")))
       .when(dueToday > 0, (el) => el.child(count(dueToday, NOTE_YELLOW, "Due today")));
+  }
+
+  trackPrs(cx) {
+    const { github } = props();
+    const ids = shared(GITHUB_KEY)?.ids;
+    if (!github || !ids) return;
+    if (!this.prSeen) {
+      const saved = localStorage.getItem("post-its.prSeen");
+      this.prSeen = new Set(saved ? JSON.parse(saved) : ids);
+      if (!saved) localStorage.setItem("post-its.prSeen", JSON.stringify(ids));
+    }
+    const fresh = ids.filter((id) => !this.prSeen.has(id));
+    const viewing = this.activeView() === github;
+    const shown = shared(FRESH_PRS_KEY) ?? [];
+    if (viewing && fresh.length) {
+      setShared(FRESH_PRS_KEY, [...new Set([...shown, ...fresh])]);
+      this.prSeen = new Set(ids);
+      localStorage.setItem("post-its.prSeen", JSON.stringify(ids));
+    } else if (!viewing && shown.length) setShared(FRESH_PRS_KEY, []);
+    const count = viewing ? 0 : fresh.length;
+    if (count !== (this.newPrs ?? 0)) {
+      this.newPrs = count;
+      cx.notify();
+    }
   }
 
   activeView() {
@@ -1250,29 +1668,76 @@ export default class PostIts extends View {
       ] },
     ];
     const number = (item, fg) => div().text_size(12).font_weight(800).text_color(fg).child(String(item.n));
-    const renderCounts = (items, on) => h_flex().gap(9).items_center().children(items.map((item) => {
-      const fg = on ? t.accent_foreground : item.n || item.iconOnly ? item.color : t.dim;
+    const renderCounts = (items) => h_flex().gap(9).items_center().children(items.map((item) => {
+      const fg = item.n || item.iconOnly ? item.color : t.dim;
       return item.iconOnly
         ? div().id(`count-${item.key}`).tooltip(item.tip).text_color(fg).child(item.icon(14))
         : h_flex().id(`count-${item.key}`).gap(4).items_center().tooltip(`${item.n} ${item.tip.toLowerCase()}`)
           .text_color(fg).child(item.icon(13)).child(number(item, fg));
     }));
-    const cell = (child, label) => {
-      const on = active === child;
-      return h_flex().id(`view-${child}`).h(30).px(14).gap(10).items_center().cursor_pointer().rounded(8)
-        .bg(on ? t.accent : t.raised).border_1().border_color(on ? t.accent : t.border)
-        .when(on, (el) => el.shadow_sm())
-        .when(!on, (el) => el.hover((s) => s.bg(t.hover).border_color(t.accent)))
-        .on_click(() => run("layout.select", { stack, child }))
-        .child(div().text_size(12).font_weight(800).text_color(on ? t.accent_foreground : t.foreground).child(label))
-        .child(renderCounts(counts.find((c) => c.view === child).items, on));
+    const labels = { [terminals]: "TERMINALS", [notes]: "POST-ITS", ...(github ? { [github]: "PRS" } : {}), ...(changes ? { [changes]: "DIFFS" } : {}) };
+    this.viewOrder = this.viewOrder ?? JSON.parse(localStorage.getItem("post-its.viewOrder") ?? "[]");
+    const order = [...this.viewOrder.filter((child) => labels[child]), ...Object.keys(labels).filter((child) => !this.viewOrder.includes(child))];
+    const items = (child) => counts.find((c) => c.view === child).items;
+    const drag = this.tabDrag;
+    this.tabWidths = this.tabWidths ?? {};
+    const endDrag = (_e, cx) => {
+      if (!this.tabDrag) return;
+      if (this.tabDrag.moved) {
+        this.tabDragged = true;
+        localStorage.setItem("post-its.viewOrder", JSON.stringify(this.viewOrder));
+      }
+      this.tabDrag = null;
+      cx.notify();
     };
-    return h_flex().size_full().px(12).gap(6).items_center().bg(t.chrome)
-      .child(div().mr(6).text_size(11).font_weight(800).text_color(t.accent).child("VIEW"))
-      .child(cell(terminals, "TERMINALS"))
-      .child(cell(notes, "POST-ITS"))
-      .when(Boolean(github), (el) => el.child(cell(github, "GITHUB")))
-      .when(Boolean(changes), (el) => el.child(cell(changes, "CODE CHANGES")));
+    const moveDrag = (e, cx) => {
+      if (!this.tabDrag) return;
+      if (e.pressed_button !== "left") { endDrag(e, cx); return; }
+      const x = e.local_position.x;
+      if (!this.tabDrag.moved && Math.abs(x - this.tabDrag.startX) < TAB_DRAG_START) return;
+      this.tabDrag.moved = true;
+      const rest = order.filter((child) => child !== this.tabDrag.child);
+      let edge = TAB_BAR_PAD, slot = rest.length;
+      for (let i = 0; i < rest.length; i++) {
+        const width = this.tabWidths[rest[i]] ?? 0;
+        if (x < edge + width / 2) { slot = i; break; }
+        edge += width + TAB_GAP;
+      }
+      rest.splice(slot, 0, this.tabDrag.child);
+      if (rest.join() !== order.join()) this.viewOrder = rest;
+      cx.notify();
+    };
+    return h_flex().id("view-tabs").size_full().px(TAB_BAR_PAD).gap(TAB_GAP).items_end().bg(t.chrome).border_b(1).border_color(t.border)
+      .on_window_mouse_move(moveDrag)
+      .on_window_mouse_up("left", endDrag)
+      .on_mouse_down("left", (e, cx) => {
+        const hit = order.find((child) => this.tabHover === child);
+        if (!hit) return;
+        this.tabDragged = false;
+        this.tabDrag = { child: hit, startX: e.local_position?.x ?? 0, moved: false };
+        cx.notify();
+      })
+      .children(order.map((child) => {
+        const on = active === child;
+        const dragging = drag?.moved && drag.child === child;
+        return h_flex().id(`view-${child}`).h(33).px(16).gap(10).items_center().cursor_pointer().rounded_t(9)
+          .on_size_change((size) => { this.tabWidths[child] = size.width; })
+          .on_hover((hovered) => { if (hovered) this.tabHover = child; else if (this.tabHover === child) this.tabHover = null; })
+          .when(on, (el) => el.bg(t.background).border_t(2).border_l(1).border_r(1).border_color(t.accent).mb(-1))
+          .when(!on && !dragging, (el) => el.hover((s) => s.bg(t.hover)))
+          .when(dragging, (el) => el.bg(on ? t.background : t.hover).opacity(0.75))
+          .on_click(() => {
+            if (this.tabDragged) { this.tabDragged = false; return; }
+            run("layout.select", { stack, child });
+          })
+          .child(div().text_size(12.5).font_weight(800).text_color(child === github && this.newPrs ? NEW_GREEN : on ? t.foreground : t.muted).child(labels[child]))
+          .when(child === github && this.newPrs > 0, (el) => el.child(h_flex().id("new-prs").flex_none().h(18).px(7).gap(5).items_center().rounded(9)
+            .bg(NEW_GREEN).text_color("#0d1117").text_size(10.5).font_weight(800)
+            .tooltip(`${this.newPrs} new pull request${this.newPrs === 1 ? "" : "s"} for you since you last looked`)
+            .child(div().size(6).rounded(3).bg("#0d1117").loop("opacity", { from: 0.3, to: 1, period: 900 }))
+            .child(`${this.newPrs} NEW`)))
+          .child(renderCounts(items(child)));
+      }));
   }
 
   panelButton(id, icon, text, on, t, onClick, afterChips = true) {
@@ -1289,7 +1754,7 @@ export default class PostIts extends View {
 
   draftChoices() {
     const d = this.draft;
-    return d.tags.length + (d.due ? 1 : 0) + (d.repeat ? 1 : 0) + (d.color && d.color !== "yellow" ? 1 : 0) + (d.issue ? 1 : 0);
+    return (this.draftDetails.value().trim() ? 1 : 0) + d.tags.length + (d.due ? 1 : 0) + (d.repeat ? 1 : 0) + (d.color && d.color !== "yellow" ? 1 : 0) + (d.issue ? 1 : 0);
   }
 
   optionsToggle(t) {
@@ -1299,7 +1764,7 @@ export default class PostIts extends View {
       .bg(open ? tint(t.accent, "33", t.selected) : t.raised).border_1().border_color(open ? t.accent : t.border).shadow_sm()
       .text_size(12).font_weight(700).text_color(t.foreground)
       .hover((s) => s.bg(open ? tint(t.accent, "4d", t.hover) : t.hover))
-      .tooltip(open ? "Hide the options" : "Tags, due date, repeat, colour and Linear issue")
+      .tooltip(open ? "Hide the options" : "Details, tags, due date, repeat, colour and Linear issue")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
         this.composerOpen = !open;
@@ -1392,6 +1857,14 @@ export default class PostIts extends View {
           .child("Add")))
       .when(this.composerOpen, (el) => el
       .child(div().h(1).bg(t.border))
+      .child(h_flex().gap(10).items_start()
+        .child(div().w(52).flex_none().pt(7).text_size(11).font_weight(600).text_color(t.dim).child("Details"))
+        .child(div().id("draft-details").flex_1().min_w(0).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input).cursor_text()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Textarea.new(this.draftDetails).w_full().text_size(12).text_color(t.foreground))))
+      .child(h_flex().gap(10).items_start()
+        .child(div().w(52).flex_none().pt(4).text_size(11).font_weight(600).text_color(t.dim).child("Format"))
+        .child(this.formatBar("draft-format", [this.add, this.draftDetails], { fg: t.foreground, dim: t.dim, line: t.border, hover: t.hover })))
       .child(option("Tags", tags, this.managingTags ? this.tagManager(t) : null))
       .child(option("Due", dues, this.draftCalendarOpen
         ? div().w(260).child(this.calendarGrid("draft", this.draftCalendar, draft.due, (day, cx) => setDue(day)(cx)))
@@ -1405,17 +1878,22 @@ export default class PostIts extends View {
   render() {
     const t = theme();
     if (props()?.role === "switch") return this.switcher(t);
+    if (editorRole()) return this.editorRoot(t);
     if (this.width !== null && this.width < RAIL_BELOW_PX) return this.rail(t);
     const open = this.notes.filter((n) => !n.done);
     const overdue = open.filter((n) => sectionOf(n) === "overdue").length;
     const footer = this.error || "Click a post-it to edit it, the box to finish it";
     const footerColor = this.error ? t.blocked : t.dim;
-    return v_flex().id("post-its").size_full().min_h(0).bg(t.background).text_size(13).track_focus(this.handle)
-      .on_size_change((size, cx) => { this.width = size.width; cx.notify(); })
+    return v_flex().id("post-its").relative().size_full().min_h(0).bg(t.background).text_size(13).track_focus(this.handle)
+      .on_size_change((size, cx) => { this.width = size.width; this.height = size.height; cx.notify(); })
       .on_key_down((e, cx) => {
+        const format = this.focusedField && FORMATS.find((f) => f.keys === e.keystroke);
+        if (format) { cx.stop_propagation(); this.toggleMark(this.focusedField, format.mark, cx); return; }
+        if (this.deleting && e.key === "enter" && !this.focusedField) { cx.stop_propagation(); this.confirmDelete(cx); return; }
         if (e.key !== "escape") return;
         cx.stop_propagation();
-        if (this.picker) { this.picker = null; cx.notify(); }
+        if (this.deleting) { this.deleting = null; cx.notify(); }
+        else if (this.picker) { this.picker = null; cx.notify(); }
         else if (this.creating) { this.creating = null; cx.notify(); }
         else if (this.managingTags) { this.managingTags = false; this.renamingTag = null; cx.notify(); }
         else if (this.draftCalendarOpen) { this.draftCalendarOpen = false; cx.notify(); }
@@ -1433,6 +1911,7 @@ export default class PostIts extends View {
       .child(v_flex().id("post-its-list").flex_1().min_h(0).mt(4).overflow_y_scrollbar().child(this.body(t)))
       .when(Boolean(this.undo), (el) => el.child(this.undoBar(t)))
       .child(h_flex().h(26).flex_none().px(20).text_size(11).text_color(footerColor)
-        .child(div().flex_1().truncate().child(footer)));
+        .child(div().flex_1().truncate().child(footer)))
+      .when(Boolean(this.deleting), (el) => el.child(this.deleteDialog(t)));
   }
 }
