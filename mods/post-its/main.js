@@ -47,6 +47,8 @@ const FOCUS_KEY = "postits.focus";
 const GITHUB_KEY = "github.counts";
 const WORKTREES_KEY = "worktrees.counts";
 const CI_KEY = "ci.counts";
+const ISSUES_KEY = "linearboard.counts";
+const RELEASES_KEY = "releases.counts";
 const FRESH_PRS_KEY = "github.fresh";
 const NEW_GREEN = "#3fb950";
 const UNDO_MS = 10000;
@@ -1635,12 +1637,14 @@ export default class PostIts extends View {
   }
 
   switcher(t) {
-    const { stack, terminals, notes, github, changes, worktrees, ci } = props();
+    const { stack, terminals, notes, github, changes, worktrees, ci, issues, releases } = props();
     const active = this.activeView();
     const open = this.notes.filter((n) => !n.done);
     const githubCounts = shared(GITHUB_KEY);
     const worktreeCounts = shared(WORKTREES_KEY);
     const ciCounts = shared(CI_KEY);
+    const issueCounts = shared(ISSUES_KEY);
+    const releaseCounts = shared(RELEASES_KEY);
     const overdue = open.filter((n) => sectionOf(n) === "overdue").length;
     const urgentCount = open.filter((n) => n.tags?.includes("urgent")).length;
     const shownSpace = spaces().find((sp) => sp.id === focused()?.space);
@@ -1679,6 +1683,15 @@ export default class PostIts extends View {
         { key: "ci-running", tip: "PRs with checks running", n: ciCounts?.running ?? 0, icon: (size) => svg("mods/workspace-chrome/clock.svg").size(size), color: "#d29922" },
         { key: "ci-passed", tip: "PRs with every check passed", n: ciCounts?.passed ?? 0, icon: (size) => svg("mods/workspace-chrome/check.svg").size(size), color: t.foreground },
       ] },
+      { view: issues, items: [
+        { key: "issues-started", tip: "Your Linear issues in progress", n: issueCounts?.started ?? 0, icon: (size) => svg("mods/linear-court/linear.svg").size(size), color: t.foreground },
+        { key: "issues-todo", tip: "Your Linear issues to do", n: issueCounts?.unstarted ?? 0, icon: (size) => svg("mods/workspace-chrome/circle-check.svg").size(size), color: t.foreground },
+        ...((issueCounts?.triage ?? 0) > 0 ? [{ key: "issues-triage", tip: "Unassigned issues in Triage", n: issueCounts.triage, icon: (size) => div().size(size - 4).rounded_full().bg("#d29922"), color: "#d29922" }] : []),
+      ] },
+      { view: releases, items: [
+        { key: "releases-staged", tip: "Changes in staging that ship in the next release", n: releaseCounts?.staged ?? 0, icon: (size) => svg("mods/workspace-chrome/layers.svg").size(size), color: t.foreground },
+        ...((releaseCounts?.waiting ?? 0) > 0 ? [{ key: "releases-waiting", tip: "Changes merged to main but not in staging yet", n: releaseCounts.waiting, icon: (size) => svg("mods/workspace-chrome/clock.svg").size(size), color: "#d29922" }] : []),
+      ] },
     ];
     const number = (item, fg) => div().text_size(12).font_weight(800).text_color(fg).child(String(item.n));
     const renderCounts = (items) => h_flex().gap(9).items_center().children(items.map((item) => {
@@ -1688,7 +1701,7 @@ export default class PostIts extends View {
         : h_flex().id(`count-${item.key}`).gap(4).items_center().tooltip(`${item.n} ${item.tip.toLowerCase()}`)
           .text_color(fg).child(item.icon(13)).child(number(item, fg));
     }));
-    const labels = { [terminals]: "TERMINALS", [notes]: "POST-ITS", ...(github ? { [github]: "PRS" } : {}), ...(changes ? { [changes]: "DIFFS" } : {}), ...(worktrees ? { [worktrees]: "WORKTREES" } : {}), ...(ci ? { [ci]: "CI" } : {}) };
+    const labels = { [terminals]: "TERMINALS", [notes]: "POST-ITS", ...(github ? { [github]: "PRS" } : {}), ...(changes ? { [changes]: "DIFFS" } : {}), ...(worktrees ? { [worktrees]: "WORKTREES" } : {}), ...(ci ? { [ci]: "CI" } : {}), ...(issues ? { [issues]: "LINEAR" } : {}), ...(releases ? { [releases]: "RELEASES" } : {}) };
     this.viewOrder = this.viewOrder ?? JSON.parse(localStorage.getItem("post-its.viewOrder") ?? "[]");
     const order = [...this.viewOrder.filter((child) => labels[child]), ...Object.keys(labels).filter((child) => !this.viewOrder.includes(child))];
     const items = (child) => counts.find((c) => c.view === child).items;

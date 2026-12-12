@@ -38,7 +38,7 @@ To start agents on issues from a fresh worktree, list your repos in `~/.config/h
 - Pick a court with the Hard (NY or MEL), Grass, Clay and Indoor buttons on the scoreboard, or a tennis theme in Settings. After installing, restart Herdr once so it loads the Melbourne theme.
 - Each player wears its space's color, except on grass, where everyone wears white.
 - An agent working with no partner on the other side rallies with a ball machine instead.
-- Click a player, or an agent in the left panel, to jump to that agent; from Post-its, Pull requests, Diffs, Worktrees or CI this brings back the Terminals page.
+- Click a player, or an agent in the left panel, to jump to that agent; from any other page this brings back the Terminals page.
 - Hover over a player to see its model, program, what it's doing, its branch and when it started.
 - Right-click a player, or an agent in the left panel, for its menu: go to it, peek at it, rename it, pin it to the top, split a shell beside it, or close it. A renamed agent shows its new name everywhere; renaming it to nothing goes back to its space's name.
 - Agents in Rally and Challenge show how long they've been in that status in the left panel.
@@ -89,6 +89,31 @@ The CI view shows the checks on your open pull requests, failing ones first.
 - A failed workflow opens to its jobs. **Show log** on a failed job shows the lines before the first error and the errors themselves, with Copy and Open job. **Re-run failed jobs** re-runs only those; **Cancel** stops a running run after asking.
 - A pull request in the merge queue shows its position, the estimated time to merge and the queue's own checks.
 - Herdr notifies you when a pull request's checks finish, with the failing workflows. The VIEW switch counts pull requests failing (red), running and passed. Checks refresh every 30 seconds while any are running, else every minute.
+
+## Linear
+
+The LINEAR view is a board of Linear issues: everything not done or cancelled, plus what was finished in the last 14 days.
+
+- **Mine** shows your issues plus everyone's Triage in the teams your open issues are in, so new requests nobody has picked up show too. The other buttons (one per team you're in, like DEVOPS) show that whole team's board. **Unassigned** narrows any board to issues nobody has.
+- Cards that aren't yours show who has them, or "Unassigned" in amber with **Take it**, which assigns the issue to you. The issue panel has **Assign to me** too, or **Unassign me** on your own issues; hovering one of your cards also shows **Unassign** in its top row. The VIEW switch counts your issues in progress and to do, and in amber the unassigned ones in Triage.
+
+- Columns follow your teams' statuses: Triage (when it has issues), Backlog (folded to a strip at first; click a column's header to fold or unfold it), Todo, In Progress, In Review and Done. Cards sort by priority, then by last update; Done shows the most recently finished first.
+- The header shows each team's active cycle with its progress and days left, or "No active cycle", then how many issues are in progress and how many you finished. The search box narrows the board by ID, title, project, status, team or label. **Labels** opens a list of the labels on the current board with how many issues have each; tick one or more to show only issues with any of them (Clear removes them). Cards show up to three of their labels.
+- Each card shows the work behind it: its worktree, the agents in it (click one to go to it), and its pull requests with their state and checks (click to open them). A card of yours with no work in Todo or In Progress offers **Serve**, the same menu as in "Order of play".
+- Drag a card to another column to change its status in Linear. The "Order of play" panel follows.
+- Click a card to open the issue beside the board: status, priority, team, project, parent and labels; Open in Linear, Copy branch and Serve; its work; the description; parent and sub-issues; and the comments, with a box to add one.
+
+## Releases
+
+The RELEASES view shows each of your Linear release pipelines side by side, like one for the web app and one for its API.
+
+- **In production:** the latest released version, when it went out, its commit and its issue count. Click its header to unfold its issues and the PRs it shipped since the release before it.
+- **In staging, ships next:** the pipeline's open release as one list: each issue (yours marked) with the PRs merged for it since production underneath, matched by the issue ID in the PR title or by Linear's link to the PR. Issues with no PR in the range say "no PR here"; changes with no issue fold into one line at the bottom ("6 changes without an issue, all from dependabot"). Long lists show 8 issues first; click "Show all" for the rest.
+- **On main, not in staging yet:** changes merged after the commit staging last passed with, if any, grouped the same way.
+- Click a box's header (or its arrow) to fold or unfold it. Staging and waiting start open, production and earlier releases folded; your choice is remembered.
+- The expected release time comes from the schedule in the layout (the `tennis-releases` block's props, `"schedule": { "days": ["Tue", "Thu"], "time": "10:30" }`, in UTC), shown in your local time. Without one, it's guessed from when recent releases went out.
+- The header shows whether automatic releases are on: the GitHub Actions variable named in the props' `"autoRelease": { "variable": "AUTO_RELEASE_ENABLED", "pipeline": "Platform" }`, read from that pipeline's repo (or set `"repo"`). When it isn't `true`, each pipeline says no release is expected. Click it to open the repo's Actions variables. Earlier releases are listed at the bottom; click one to unfold its issues and PRs (loaded when you open it), or its issue count to open it in Linear.
+- Each pipeline's GitHub repo is found by looking for its release commit in your local checkouts. The VIEW switch counts the changes that ship next, and in amber those not in staging yet. It refreshes every 5 minutes.
 
 ## Resume Claude sessions
 

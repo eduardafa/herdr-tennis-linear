@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Linear",
+  "palette": [
+    { "title": "Linear board", "command": "layout.select", "args": { "stack": "tennis-views", "child": "tennis-linear-board" }, "words": "linear board issues kanban status cycle" }
+  ]
+}

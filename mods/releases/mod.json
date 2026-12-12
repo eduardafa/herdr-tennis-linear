@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Releases",
+  "palette": [
+    { "title": "Releases", "command": "layout.select", "args": { "stack": "tennis-views", "child": "tennis-releases" }, "words": "releases production staging deploy version next release linear" }
+  ]
+}

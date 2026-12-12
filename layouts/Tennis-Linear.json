@@ -58,7 +58,9 @@
             "github": "tennis-github",
             "changes": "tennis-changes",
             "worktrees": "tennis-worktrees",
-            "ci": "tennis-ci"
+            "ci": "tennis-ci",
+            "issues": "tennis-linear-board",
+            "releases": "tennis-releases"
           }
         },
         "height": 40,
@@ -245,6 +247,40 @@
           "content": {
             "mod": "ci"
           }
+        },
+        {
+          "id": "tennis-linear-board",
+          "type": "block",
+          "background": "background",
+          "content": {
+            "mod": "linear-board",
+            "props": {
+              "stack": "tennis-views",
+              "terminals": "tennis-play",
+              "worktrees": "tennis-worktrees"
+            }
+          }
+        },
+        {
+          "id": "tennis-releases",
+          "type": "block",
+          "background": "background",
+          "content": {
+            "mod": "releases",
+            "props": {
+              "schedule": {
+                "days": [
+                  "Tue",
+                  "Thu"
+                ],
+                "time": "10:30"
+              },
+              "autoRelease": {
+                "variable": "AUTO_RELEASE_ENABLED",
+                "pipeline": "Platform"
+              }
+            }
+          }
         }
       ]
     },
@@ -299,6 +335,34 @@
       "resizable": false,
       "content": {
         "mod": "ci",
+        "props": {
+          "role": "watch"
+        }
+      }
+    },
+    {
+      "id": "tennis-linear-board-watch",
+      "type": "block",
+      "size": {
+        "px": 0
+      },
+      "resizable": false,
+      "content": {
+        "mod": "linear-board",
+        "props": {
+          "role": "watch"
+        }
+      }
+    },
+    {
+      "id": "tennis-releases-watch",
+      "type": "block",
+      "size": {
+        "px": 0
+      },
+      "resizable": false,
+      "content": {
+        "mod": "releases",
         "props": {
           "role": "watch"
         }
