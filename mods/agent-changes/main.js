@@ -31,6 +31,10 @@ const detailPath = (id) => `${appHome()}/${DETAILS_DIR}/${id.replace(/[^A-Za-z0-
 const tilde = (path) => (path.startsWith(`${home()}/`) ? `~${path.slice(home().length)}` : path);
 const inside = (path, root) => Boolean(root) && (path === root || path.startsWith(`${root}/`));
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const CHECKOUTS_MS = 30000;
+const scratch = (path) => /^\/(private\/)?(tmp|var\/folders)\//.test(path) || path.startsWith(`${home()}/.claude/`);
+const parent = (path) => path.slice(0, path.lastIndexOf("/")) || "/";
+const realTurn = (turn) => ({ ...turn, outside: (turn.outside ?? []).filter((f) => !scratch(f.path)) });
 
 const watching = () => props()?.role === "watch";
 const turnsPath = () => `${appHome()}/${TURNS_FILE}`;
@@ -48,7 +52,7 @@ function duration(ms) {
 function readTurns(text) {
   try {
     const turns = JSON.parse(text ?? "{}").turns;
-    return Array.isArray(turns) ? turns : [];
+    return Array.isArray(turns) ? turns.map(realTurn).filter((t) => t.files > 0 || t.outside.length) : [];
   } catch (_e) {
     return [];
   }
@@ -103,7 +107,7 @@ function parsePatch(text) {
   return lines;
 }
 
-async function sessionEdits(address, since) {
+async function transcriptOf(address) {
   const got = await hc(["get", address, "--json"]).catch(() => null);
   const term = got?.code === 0 ? JSON.parse(got.stdout) : null;
   const pid = term?.foreground?.pid;
@@ -111,7 +115,27 @@ async function sessionEdits(address, since) {
   const session = JSON.parse((await readTextFile(`${home()}/.claude/sessions/${pid}.json`).catch(() => null)) ?? "null");
   if (!session?.sessionId) return null;
   const found = await exec("find", [`${home()}/.claude/projects`, "-maxdepth", "2", "-name", `${session.sessionId}.jsonl`]);
-  const transcript = found.stdout.trim().split("\n")[0];
+  return found.stdout.trim().split("\n")[0] || null;
+}
+
+async function sessionFiles(address) {
+  const transcript = await transcriptOf(address);
+  if (!transcript) return [];
+  const r = await exec("sh", ["-c", 'grep -F \'"structuredPatch"\' "$1" | grep -noE \'"(timestamp|filePath)":"[^"]*"\'', "sh", transcript], { timeout: 30000 });
+  const lines = new Map();
+  for (const match of r.stdout.split("\n")) {
+    const m = /^(\d+):"(timestamp|filePath)":"(.*)"$/.exec(match);
+    if (!m) continue;
+    const entry = lines.get(m[1]) ?? { at: 0, paths: new Set() };
+    if (m[2] === "timestamp") entry.at = Date.parse(m[3]) || 0;
+    else entry.paths.add(m[3]);
+    lines.set(m[1], entry);
+  }
+  return [...lines.values()].flatMap(({ at, paths }) => [...paths].map((path) => ({ path, at })));
+}
+
+async function sessionEdits(address, since) {
+  const transcript = await transcriptOf(address);
   if (!transcript) return null;
   const lines = await exec("sh", ["-c", 'tail -c 6000000 "$1" | grep -F \'"structuredPatch"\'', "sh", transcript], { timeout: 30000 });
   const edits = [];
@@ -164,6 +188,9 @@ export default class AgentChanges extends View {
     this.mode = localStorage.getItem("agentchanges.mode") ?? "uncommitted";
     this.agent = null;
     this.roots = new Map();
+    this.dirRoots = new Map();
+    this.checkouts = new Map();
+    this.checkoutPick = new Map();
     this.view = null;
     this.file = null;
     this.patch = null;
@@ -174,6 +201,8 @@ export default class AgentChanges extends View {
     this.seenUpdate = shared(UPDATED_KEY);
     this.loadTurns(cx);
     cx.spawn(async (cx) => { this.shownAgent = this.current()?.agent.address ?? null; this.load(cx); });
+    this.scanCheckouts(cx);
+    cx.timer.every(CHECKOUTS_MS, (cx) => this.scanCheckouts(cx));
     cx.timer.every(1000, (cx) => {
       const shown = this.current()?.agent.address ?? null;
       if (shown !== this.shownAgent) {
@@ -189,6 +218,16 @@ export default class AgentChanges extends View {
       if (updated === this.seenUpdate) return;
       this.seenUpdate = updated;
       this.loadTurns(cx, () => { if (this.mode !== "committed") this.load(cx); });
+    });
+  }
+
+  scanCheckouts(cx) {
+    if (this.scanningCheckouts) return;
+    this.scanningCheckouts = true;
+    cx.spawn(async (cx) => {
+      for (const item of this.listed()) await this.findCheckouts(item).catch(() => null);
+      this.scanningCheckouts = false;
+      cx.notify();
     });
   }
 
@@ -248,7 +287,7 @@ export default class AgentChanges extends View {
       const files = changed ? await numstat(end.root, on, turn.snap.tree, end.tree).catch(() => []) : [];
       const edits = on ? null : await sessionEdits(agent.address, turn.started).catch(() => null);
       const root = end?.root ?? null;
-      const outside = summarize((edits ?? []).filter((edit) => !inside(edit.path, root)));
+      const outside = summarize((edits ?? []).filter((edit) => !inside(edit.path, root) && !scratch(edit.path)));
       if (!changed && !outside.length) return;
       const id = `${agent.address}-${turn.started}`;
       if (outside.length) {
@@ -339,6 +378,52 @@ export default class AgentChanges extends View {
     return this.roots.get(key);
   }
 
+  async dirRoot(dir) {
+    if (!this.dirRoots.has(dir)) {
+      const r = await git(dir, null, ["rev-parse", "--show-toplevel"]).catch(() => null);
+      this.dirRoots.set(dir, r?.code === 0 ? r.stdout.trim() : null);
+    }
+    return this.dirRoots.get(dir);
+  }
+
+  async findCheckouts(item) {
+    const address = item.agent.address;
+    const cached = this.checkouts.get(address);
+    if (cached && Date.now() - cached.at < CHECKOUTS_MS) return cached.list;
+    const own = await this.rootOf(item);
+    const last = new Map();
+    if (own) last.set(own, 0);
+    const edits = item.on ? [] : await sessionFiles(address).catch(() => []);
+    for (const edit of edits) {
+      if (scratch(edit.path)) continue;
+      const root = await this.dirRoot(parent(edit.path));
+      if (root) last.set(root, Math.max(last.get(root) ?? 0, edit.at));
+    }
+    const list = [];
+    for (const [root, at] of last) {
+      const on = root === own ? item.on : null;
+      const b = await git(root, on, ["branch", "--show-current"]).catch(() => null);
+      list.push({ root, on, at, own: root === own, branch: b?.code === 0 ? b.stdout.trim() : "" });
+    }
+    list.sort((a, b) => b.at - a.at || Number(b.own) - Number(a.own));
+    this.checkouts.set(address, { at: Date.now(), list });
+    return list;
+  }
+
+  checkoutOf(item) {
+    const list = this.checkouts.get(item.agent.address)?.list ?? [];
+    const wanted = this.checkoutPick.get(item.agent.address);
+    return list.find((c) => c.root === wanted) ?? list[0] ?? null;
+  }
+
+  pickCheckout(item, root, cx) {
+    this.checkoutPick.set(item.agent.address, root);
+    this.file = null;
+    this.patch = null;
+    this.commit = null;
+    this.load(cx);
+  }
+
   load(cx) {
     const item = this.current();
     if (!item?.cwd) { this.view = null; cx.notify(); return; }
@@ -350,14 +435,16 @@ export default class AgentChanges extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const root = await this.rootOf(item);
-        if (!root) throw new Error("This agent isn't working in a git repository.");
+        await this.findCheckouts(item);
+        const checkout = this.checkoutOf(item);
+        if (!checkout) throw new Error("This agent isn't working in a git repository.");
+        const { root, on } = checkout;
         let view;
         if (mode === "uncommitted") {
-          const snap = await snapshot(item.cwd, item.on);
+          const snap = await snapshot(root, on);
           if (!snap) throw new Error("Couldn't read the working tree.");
           const from = snap.head ?? EMPTY_TREE;
-          view = { root, on: item.on, from, to: snap.tree, files: await numstat(root, item.on, from, snap.tree) };
+          view = { root, on, from, to: snap.tree, files: await numstat(root, on, from, snap.tree) };
         } else if (mode === "turns") {
           const turns = this.turnsFor(item.agent.address);
           const turn = turns.find((t) => t.id === this.turnId) ?? turns[0] ?? null;
@@ -366,9 +453,9 @@ export default class AgentChanges extends View {
           const outsideFiles = (turn?.outside ?? []).map((f) => ({ ...f, outside: true }));
           view = turn
             ? { root: turn.root, on: turn.on, from: turn.from?.tree, to: turn.to?.tree, files: [...gitFiles, ...outsideFiles], turn }
-            : { root, on: item.on, files: [], turns: [] };
+            : { root, on, files: [], turns: [] };
         } else {
-          view = await this.committed(root, item.on);
+          view = await this.committed(root, on);
         }
         if (this.token !== token) return;
         this.view = view;
@@ -454,6 +541,10 @@ export default class AgentChanges extends View {
     const turns = this.turnsFor(agent.address).length;
     const outside = new Set(this.turnsFor(agent.address).flatMap((turn) => (turn.outside ?? []).map((f) => f.path))).size;
     const name = agent.tab_name && !/^\d+$/.test(agent.tab_name) ? agent.tab_name : agent.space_name;
+    const checkouts = this.checkouts.get(agent.address)?.list ?? [];
+    const picked = this.checkoutOf(item);
+    const branch = picked?.branch || item.branch;
+    const elsewhere = Boolean(picked) && !picked.own;
     return v_flex().id(`agent-${agent.address}`).px(10).py(7).gap(2).rounded(7).cursor_pointer()
       .when(selected, (el) => el.bg(t.selected))
       .when(!selected, (el) => el.hover((s) => s.bg(t.hover)))
@@ -462,7 +553,11 @@ export default class AgentChanges extends View {
         .child(div().size(7).flex_none().rounded(4).bg(t[agent.status] ?? t.idle))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_weight(600).text_color(t.foreground).child(name)))
       .child(h_flex().gap(6).items_center().text_size(10.5).text_color(t.dim)
-        .when(Boolean(item.branch), (el) => el.child(div().flex_1().min_w(0).truncate().child(item.branch)))
+        .when(Boolean(branch), (el) => el.child(div().id(`branch-${agent.address}`).flex_1().min_w(0).truncate()
+          .when(elsewhere, (b) => b.text_color(t.muted))
+          .tooltip(picked ? `${elsewhere ? "Editing in" : "In"} ${tilde(picked.root)}${checkouts.length > 1 ? `, one of ${checkouts.length} checkouts it edited` : ""}` : branch)
+          .child(branch)))
+        .when(checkouts.length > 1, (el) => el.child(div().flex_none().child(`+${checkouts.length - 1}`)))
         .when(turns > 0, (el) => el.child(div().flex_none().child(`${turns} turn${turns === 1 ? "" : "s"}`)))
         .when(outside > 0, (el) => el.child(div().id(`outside-${agent.address}`).flex_none().px(4).rounded(4).bg(`${AMBER}26`).text_color(AMBER).font_weight(700)
           .tooltip(`Changed ${outside} file${outside === 1 ? "" : "s"} outside its space`).child(`${outside} outside`))));
@@ -593,22 +688,43 @@ export default class AgentChanges extends View {
           .child(`${lines.length - MAX_LINES} more lines not shown.`))));
   }
 
+  checkoutBar(item, t) {
+    const list = this.checkouts.get(item.agent.address)?.list ?? [];
+    if (list.length < 2) return null;
+    const chosen = this.checkoutOf(item);
+    return h_flex().flex_none().gap(6).items_center().flex_wrap()
+      .child(div().text_size(10.5).font_weight(800).text_color(t.dim).child("CHECKOUT"))
+      .children(list.map((c) => {
+        const on = c.root === chosen?.root;
+        return h_flex().id(`checkout-${c.root}`).h(24).px(9).gap(6).items_center().rounded(6).cursor_pointer()
+          .bg(on ? t.selected : t.chrome).border_1().border_color(on ? t.accent : t.border)
+          .hover((s) => s.border_color(t.accent))
+          .tooltip(`${tilde(c.root)}${c.own ? ", where this agent runs" : ""}${c.at ? `, last edited ${day(c.at)}${clock(c.at)}` : ""}`)
+          .on_click((_e, cx) => this.pickCheckout(item, c.root, cx))
+          .child(div().text_size(11.5).font_weight(on ? 700 : 500).text_color(t.foreground).child(c.root.split("/").pop()))
+          .when(Boolean(c.branch), (el) => el.child(div().max_w(220).truncate().text_size(10.5).text_color(t.dim).child(c.branch)));
+      }));
+  }
+
   main(item, t) {
     if (!item) return div().p(20).text_size(12.5).text_color(t.dim).child("No agents running. Start one and its changes show up here.");
     const name = item.agent.tab_name && !/^\d+$/.test(item.agent.tab_name) ? item.agent.tab_name : item.agent.space_name;
     const files = this.view?.files ?? [];
     const add = files.reduce((n, f) => n + f.add, 0);
     const del = files.reduce((n, f) => n + f.del, 0);
-    const empty = this.mode === "uncommitted" ? "Nothing uncommitted in this worktree."
+    const empty = this.mode === "uncommitted" ? "Nothing uncommitted in this checkout. Committed shows its branch's commits."
       : this.mode === "turns" ? null : this.view?.commits?.length ? "No file changes." : null;
     return v_flex().flex_1().min_w(0).h_full().min_h(0).p(16).gap(12)
       .child(h_flex().flex_none().gap(12).items_center()
         .child(v_flex().flex_1().min_w(0)
           .child(div().truncate().text_size(15).font_weight(700).text_color(t.foreground).child(name))
-          .child(div().truncate().text_size(11).text_color(t.dim).child([item.branch, item.cwd].filter(Boolean).join("  "))))
+          .child(div().truncate().text_size(11).text_color(t.dim).child(this.mode === "turns" || !this.checkoutOf(item)
+            ? [item.branch, item.cwd].filter(Boolean).join("  ")
+            : [this.checkoutOf(item).branch, tilde(this.checkoutOf(item).root)].filter(Boolean).join("  "))))
         .child(this.modeTabs(t))
         .child(div().id("changes-refresh").px(8).py(3).rounded(5).cursor_pointer().bg(t.raised).text_size(12).text_color(t.foreground)
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.load(cx)).child(this.loading ? "Loading" : "Refresh")))
+      .when(this.mode !== "turns" && (this.checkouts.get(item.agent.address)?.list.length ?? 0) > 1, (el) => el.child(this.checkoutBar(item, t)))
       .when(this.mode !== "turns" && this.outsideCount(item) > 0, (el) => el.child(h_flex().id("outside-note").flex_none().px(10).py(6).gap(8).items_center().rounded(7)
         .bg(`${AMBER}1f`).border_1().border_color(`${AMBER}66`).cursor_pointer()
         .on_click((_e, cx) => this.setMode("turns", cx))
@@ -625,7 +741,7 @@ export default class AgentChanges extends View {
       .when(!this.error && !this.loading && !files.length && Boolean(empty) && Boolean(this.view), (el) => el.child(div().text_size(12.5).text_color(t.dim).child(empty)))
       .when(files.length > 0, (el) => el.child(h_flex().flex_1().min_h(0).gap(10).items_stretch()
         .child(this.fileList(t))
-        .child(this.patchView(t))));
+        .when(Boolean(this.file), (el) => el.child(this.patchView(t)))));
   }
 
   render() {

@@ -68,11 +68,12 @@ The DIFFS view shows what each agent changed.
 
 - Pick an agent on the left (the focused one is picked for you). **Uncommitted** shows everything not committed in its worktree, new files included; **Turns** lists each time it worked, so you see exactly what that turn changed; **Committed** shows its branch's commits since `origin/main`, whole or one at a time.
 - Turns are recorded in the background: Herdr snapshots the worktree when the agent starts working and when it goes idle, without touching your index or branches.
-- A Claude Code agent's edits to files outside its space show too, in an amber OUTSIDE THIS SPACE list, with the exact changes.
+- A Claude Code agent that edits other checkouts (other worktrees or repos) gets a CHECKOUT row: one button per checkout, the most recently edited first and picked for you. Uncommitted and Committed show the picked one, and the agent list shows its branch (with "+N" for the other checkouts).
+- A Claude Code agent's edits to files outside its space show too, in an amber OUTSIDE THIS SPACE list, with the exact changes. Scratch files (in temp folders) and files under `~/.claude` are left out.
 
 ## Resume Claude sessions
 
-Press `cmd-shift-r` (or "Resume a Claude session" in the palette) for your recent Claude Code sessions with their title, last prompt, folder, branch and when they were last active. Enter or a click resumes one in a new tab in its folder's space; a running one takes you to it.
+Press `cmd-shift-r` (or "Resume a Claude session" in the palette) for your recent Claude Code sessions with their title, last prompt, folder, branch and when they were last active. Enter or a click resumes one in its own new space; Shift+Enter or As a tab adds it as a tab to the space already open on its folder. A running one takes you to it.
 
 After your laptop restarts, Herdr notices the tabs that were running Claude and offers to resume them right where they were (Resume here, or Resume all).
 

@@ -97,7 +97,7 @@ export default class ClaudeSessions extends View {
     this.selected = 0;
     this.search = InputState.new({ placeholder: "Search by title, folder, branch or prompt" });
     this.search.on("change", (_e, cx) => { this.selected = 0; cx.notify(); });
-    this.search.on("submit", (_e, cx) => { const s = this.filtered()[this.selected]; if (s) this.open(s, cx); });
+    this.search.on("submit", (e, cx) => { const s = this.filtered()[this.selected]; if (s) this.open(s, cx, Boolean(e?.shift)); });
     this.handle = cx.focus_handle();
     if (checking()) { this.sessions = []; return; }
     this.search.focus();
@@ -217,12 +217,12 @@ export default class ClaudeSessions extends View {
     return all.find((s) => s.folder === cwd && !s.machine) ?? null;
   }
 
-  open(session, cx) {
+  open(session, cx, asTab = false) {
     if (this.live.has(session.id)) { this.goTo(session, cx); return; }
     const name = (session.title || session.prompt || "Claude").slice(0, 40);
-    const space = this.spaceFor(session.cwd);
+    const space = asTab ? this.spaceFor(session.cwd) : null;
     if (space) run("tab.new", { space: space.id, name, folder: session.cwd, argv: resumeCommand(session.id) });
-    else run("space.new", { folder: session.cwd, tab: name, argv: resumeCommand(session.id) });
+    else run("space.new", { name, folder: session.cwd, tab: name, argv: resumeCommand(session.id) });
     closeOverlay(props().overlay);
   }
 
@@ -299,7 +299,13 @@ export default class ClaudeSessions extends View {
   row(session, index, t) {
     const on = index === this.selected;
     const live = this.live.has(session.id);
-    return h_flex().id(`session-${session.id}`).flex_none().mx(10).px(10).py(8).gap(12).items_center().rounded(8).cursor_pointer()
+    const tabSpace = on || this.hovered === session.id ? this.spaceFor(session.cwd) : null;
+    return h_flex().id(`session-${session.id}`)
+      .on_hover((hovered, cx) => {
+        if (hovered) this.hovered = session.id;
+        else if (this.hovered === session.id) this.hovered = null;
+        cx.notify();
+      }).flex_none().mx(10).px(10).py(8).gap(12).items_center().rounded(8).cursor_pointer()
       .bg(on ? t.selected : "#00000000")
       .hover((s) => s.bg(on ? t.selected : t.hover))
       .on_click((_e, cx) => { this.selected = index; this.open(session, cx); })
@@ -311,6 +317,13 @@ export default class ClaudeSessions extends View {
           .when(Boolean(session.branch), (el) => el.child(h_flex().flex_none().gap(3).items_center()
             .child(svg("mods/workspace-chrome/git-branch.svg").size(10)).child(session.branch)))))
       .child(div().flex_none().text_size(11).text_color(t.dim).child(ago(session.at)))
+      .when(!live && Boolean(tabSpace), (el) => el.child(div().id(`as-tab-${session.id}`).flex_none().px(8).py(3).rounded(6)
+        .text_size(11.5).font_weight(600).text_color(t.muted).border_1().border_color(t.border)
+        .hover((s) => s.text_color(t.foreground).bg(t.hover))
+        .tooltip(`Open it as a tab in ${tabSpace?.name ?? "that space"} (Shift+Enter)`)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); this.selected = index; this.open(session, cx, true); })
+        .child("As a tab")))
       .child(live
         ? div().flex_none().w(78).text_center().px(8).py(3).rounded(6).text_size(11.5).font_weight(700).bg(`${t.working}26`).text_color(t.working).child("Running")
         : div().flex_none().w(78).text_center().px(8).py(3).rounded(6).text_size(11.5).font_weight(700).bg(on ? t.accent : t.raised)
@@ -332,7 +345,7 @@ export default class ClaudeSessions extends View {
         .child(div().text_size(15).font_weight(700).text_color(t.foreground).child("Resume a Claude session"))
         .child(div().text_size(11.5).text_color(t.dim).child(this.sessions ? `${this.sessions.length} sessions` : "Loading..."))
         .child(div().flex_1())
-        .child(div().text_size(11).text_color(t.dim).child("Enter resumes, Esc closes")))
+        .child(div().text_size(11).text_color(t.dim).child("Enter resumes in its own space, Shift+Enter as a tab, Esc closes")))
       .when(this.restorable.length > 0, (el) => el.child(this.restoreBox(t)))
       .child(div().id("sessions-search").flex_none().mx(16).mt(12).h(34).px(10).flex().items_center().rounded(7)
         .bg(t.background).border_1().border_color(t.input).cursor_text()
