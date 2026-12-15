@@ -25,8 +25,13 @@ const REVIEW_TABS = [
 const COMMENTS_QUERY = `query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
     id body headRefOid state isDraft reviewDecision isInMergeQueue autoMergeRequest { enabledAt }
+    viewerCanLabel labels(first: 30) { nodes { name color } }
+    mergeStateStatus viewerCanUpdateBranch viewerCanEnableAutoMerge viewerCanDisableAutoMerge baseRefName
+    mergeQueue { url } mergeQueueEntry { position estimatedTimeToMerge }
+    repository { squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed }
     comments(last: 50) { nodes { id author { login __typename } body createdAt url } }
-    reviews(last: 30) { nodes { id author { login __typename } state body submittedAt url } }
+    reviews(last: 30) { nodes { id author { login __typename } state body submittedAt url commit { oid } } }
+    requestEvents: timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 40) { nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on User { login } ... on Team { name } } } } }
     reviewRequests(first: 20) { nodes { asCodeOwner requestedReviewer { __typename ... on User { login } ... on Team { name slug } ... on Bot { login } ... on Mannequin { login } } } }
     latestReviews(first: 30) { nodes { author { login __typename } state submittedAt } }
     latestOpinionatedReviews(first: 30) { nodes { author { login __typename } state submittedAt } }
@@ -79,8 +84,18 @@ function candidatesOf(repo) {
   return [...users.sort((a, b) => Number(b.suggested) - Number(a.suggested) || a.name.localeCompare(b.name)), ...teams.sort((a, b) => a.name.localeCompare(b.name))];
 }
 
+const ageColor = (iso) => {
+  const hours = (Date.now() - new Date(iso).getTime()) / 3600000;
+  return hours >= 48 ? RED : hours >= 24 ? AMBER : null;
+};
+
 function reviewersOf(node) {
   const people = new Map();
+  const askedAt = new Map();
+  for (const e of node?.requestEvents?.nodes ?? []) {
+    const who = e.requestedReviewer?.login ?? e.requestedReviewer?.name;
+    if (who) askedAt.set(who, e.createdAt);
+  }
   for (const r of node?.latestReviews?.nodes ?? []) {
     if (!r.author) continue;
     people.set(r.author.login, { name: r.author.login, state: r.state, at: r.submittedAt, bot: r.author.__typename === "Bot", requested: false, codeOwner: false });
@@ -95,7 +110,7 @@ function reviewersOf(node) {
     if (!who) continue;
     const name = who.login ?? who.name;
     const known = people.get(name);
-    people.set(name, { ...(known ?? { name, at: null, bot: who.__typename === "Bot" }), state: "PENDING", again: Boolean(known), team: who.__typename === "Team", slug: who.slug ?? null, requested: true, codeOwner: q.asCodeOwner });
+    people.set(name, { ...(known ?? { name, at: null, bot: who.__typename === "Bot" }), state: "PENDING", again: Boolean(known), team: who.__typename === "Team", slug: who.slug ?? null, requested: true, codeOwner: q.asCodeOwner, askedAt: askedAt.get(name) ?? null });
   }
   return [...people.values()].sort((a, b) => (REVIEWER_STATES[a.state]?.order ?? 9) - (REVIEWER_STATES[b.state]?.order ?? 9) || a.name.localeCompare(b.name));
 }
@@ -244,6 +259,217 @@ export class ReviewPanel {
     this.reviewerSearch = InputState.new({ placeholder: "Search people and teams" });
     this.reviewerSearch.on("change", (_e, cx) => cx.notify());
     this.changingReviewer = null;
+    this.labelPickerFor = null;
+    this.mergeAsk = null;
+    this.since = new Map();
+    this.sinceView = new Map();
+    this.oldGuides = new Map();
+    this.repoLabels = new Map();
+    this.labelSearch = InputState.new({ placeholder: "Search labels" });
+    this.labelSearch.on("change", (_e, cx) => cx.notify());
+    this.changingLabel = null;
+  }
+
+  toggleLabelPicker(pr, cx) {
+    const key = keyOf(pr);
+    const repo = `${pr.owner}/${pr.repo}`;
+    this.labelPickerFor = this.labelPickerFor === key ? null : key;
+    this.labelSearch.set_value("");
+    cx.notify();
+    if (!this.labelPickerFor || this.repoLabels.get(repo)?.list) return;
+    this.repoLabels.set(repo, { loading: true });
+    cx.spawn(async (cx) => {
+      const query = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { labels(first: 100, orderBy: { field: NAME, direction: ASC }) { nodes { name color description } } } }";
+      const r = await exec("gh", ["api", "graphql", "-f", `query=${query}`, "-F", `owner=${pr.owner}`, "-F", `repo=${pr.repo}`], { timeout: 30000 });
+      const parsed = r.code === 0 ? JSON.parse(r.stdout || "{}") : null;
+      const nodes = parsed?.data?.repository?.labels?.nodes;
+      this.repoLabels.set(repo, nodes ? { list: nodes } : { error: (parsed?.errors?.[0]?.message ?? (r.stderr || r.stdout)).trim().replace(/^gh: /, "") });
+      cx.notify();
+    });
+  }
+
+  changeLabel(pr, name, add, cx) {
+    if (this.changingLabel) return;
+    this.changingLabel = name;
+    cx.notify();
+    const base = `repos/${pr.owner}/${pr.repo}/issues/${pr.number}/labels`;
+    const args = add ? ["api", "--method", "POST", base, "-f", `labels[]=${name}`] : ["api", "--method", "DELETE", `${base}/${encodeURIComponent(name)}`];
+    cx.spawn(async (cx) => {
+      const r = await exec("gh", args, { timeout: 30000 });
+      if (r.code !== 0) {
+        const body = (() => { try { return JSON.parse(r.stdout).message; } catch { return null; } })() ?? (r.stderr || r.stdout).trim().replace(/^gh: /, "");
+        notify({ title: add ? `Couldn't add the ${name} label` : `Couldn't remove the ${name} label`, body, level: "error" });
+      } else {
+        const detail = this.details.get(keyOf(pr));
+        if (detail?.live) {
+          const color = (this.repoLabels.get(`${pr.owner}/${pr.repo}`)?.list ?? []).find((l) => l.name === name)?.color ?? "8b949e";
+          const labels = add ? [...detail.live.labels, { name, color }] : detail.live.labels.filter((l) => l.name !== name);
+          this.details.set(keyOf(pr), { ...detail, live: { ...detail.live, labels } });
+        }
+        if (add) this.labelSearch.set_value("");
+        this.requestRefresh?.(cx);
+      }
+      this.changingLabel = null;
+      cx.notify();
+    });
+  }
+
+  mergeActions(pr, live) {
+    if (!live || live.state !== "OPEN" || live.draft || !pr.yours) return [];
+    const actions = [];
+    if (live.inQueue) actions.push({ key: "dequeue", label: "Remove from merge queue", color: RED,
+      ask: "It leaves the merge queue and won't merge until it's added again." });
+    else if (live.queue && live.mergeState === "CLEAN" && !live.autoMerge) actions.push({ key: "enqueue", label: "Add to merge queue", color: GREEN, primary: true,
+      ask: `It joins the merge queue for ${live.base} now. Once its queue checks pass, GitHub merges it.` });
+    if (!live.inQueue && live.autoMerge && live.canStopAuto) actions.push({ key: "stop-auto", label: live.queue ? "Cancel merge when ready" : "Cancel auto-merge", color: RED,
+      ask: "It stays open and won't merge on its own." });
+    else if (!live.inQueue && !live.autoMerge && live.canAuto && (live.queue || live.method)) actions.push({ key: "auto", label: live.queue ? "Merge when ready" : "Enable auto-merge", color: GREEN, primary: !(live.queue && live.mergeState === "CLEAN"),
+      ask: live.queue ? `GitHub adds it to the merge queue for ${live.base} once its reviews and required checks pass, then merges it.`
+        : `GitHub merges it into ${live.base} (${live.method.toLowerCase()}) as soon as its reviews and checks pass.` });
+    if (!live.inQueue && live.mergeState === "BEHIND" && live.canUpdate) actions.push({ key: "update", label: "Update branch", color: null,
+      ask: `GitHub merges ${live.base} into this branch and pushes the merge commit, which starts its checks again.` });
+    return actions;
+  }
+
+  runMerge(cx) {
+    const ask = this.mergeAsk;
+    if (!ask || ask.sending) return;
+    const { pr, action } = ask;
+    const detail = this.details.get(keyOf(pr));
+    const live = detail?.live;
+    const id = live?.id ?? pr.id;
+    const head = detail?.head ?? pr.head;
+    const calls = {
+      enqueue: ["mutation($id: ID!, $head: GitObjectID) { enqueuePullRequest(input: { pullRequestId: $id, expectedHeadOid: $head }) { clientMutationId } }", true],
+      dequeue: ["mutation($id: ID!) { dequeuePullRequest(input: { id: $id }) { clientMutationId } }", false],
+      auto: [`mutation($id: ID!, $head: GitObjectID) { enablePullRequestAutoMerge(input: { pullRequestId: $id, expectedHeadOid: $head${live?.queue ? "" : `, mergeMethod: ${live?.method ?? "SQUASH"}`} }) { clientMutationId } }`, true],
+      "stop-auto": ["mutation($id: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $id }) { clientMutationId } }", false],
+      update: ["mutation($id: ID!, $head: GitObjectID) { updatePullRequestBranch(input: { pullRequestId: $id, expectedHeadOid: $head }) { clientMutationId } }", true],
+    };
+    const [mutation, withHead] = calls[action.key];
+    this.mergeAsk = { ...ask, sending: true, error: null };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const args = ["api", "graphql", "-f", `query=${mutation}`, "-f", `id=${id}`, ...(withHead ? ["-f", `head=${head}`] : [])];
+      const r = await exec("gh", args, { timeout: 30000 });
+      const parsed = (() => { try { return JSON.parse(r.stdout || "{}"); } catch { return {}; } })();
+      const error = parsed.errors?.[0]?.message ?? (r.code !== 0 ? (r.stderr || r.stdout).trim().replace(/^gh: /, "") : null);
+      if (error) this.mergeAsk = { ...this.mergeAsk, sending: false, error };
+      else {
+        this.mergeAsk = null;
+        notify({ title: `${action.label}: ${pr.repo} #${pr.number}`, body: pr.title, level: "success", timeout: 4000 });
+        this.loadDetails(pr, cx);
+        this.requestRefresh?.(cx);
+      }
+      cx.notify();
+    });
+  }
+
+  mergeRow(pr, live, t) {
+    if (!live || !pr.yours || live.state !== "OPEN") return null;
+    const actions = this.mergeActions(pr, live);
+    const state = live.draft ? null
+      : live.inQueue ? [`In the merge queue${live.queueEntry?.position ? `, position ${live.queueEntry.position}` : ""}${live.queueEntry?.estimatedTimeToMerge ? `, about ${Math.max(1, Math.round(live.queueEntry.estimatedTimeToMerge / 60))} min to merge` : ""}`, t.accent]
+      : live.mergeState === "DIRTY" ? [`Merge conflicts with ${live.base}`, RED]
+      : live.mergeState === "BEHIND" ? [`Behind ${live.base}`, AMBER]
+      : live.mergeState === "BLOCKED" ? ["Blocked: waiting on reviews or required checks", AMBER]
+      : live.mergeState === "UNSTABLE" ? ["Some checks are failing", RED]
+      : live.mergeState === "CLEAN" ? ["Ready to merge", GREEN]
+      : null;
+    const reasons = { conflicts: live.mergeState === "DIRTY", failing: Boolean(pr.checks?.failed) };
+    const fixable = !live.draft && (reasons.conflicts || reasons.failing) && Boolean(this.fixWithClaude);
+    if (!actions.length && !state && !fixable) return null;
+    return h_flex().gap(6).flex_wrap().items_center()
+      .children(actions.map((a) => this.button(`merge-${a.key}`, a.label, t, (cx) => { this.mergeAsk = { pr, action: a, error: null }; cx.notify(); },
+        { primary: Boolean(a.primary), color: a.color ?? t.foreground })))
+      .when(fixable, (el) => el.child(this.button("merge-fix-claude", "Fix with Claude", t, () => this.fixWithClaude(pr, reasons),
+        { color: t.accent, tip: "Open this branch's worktree with a new Claude session told what to fix" })))
+      .when(Boolean(state), (el) => el.child(div().flex_none().text_size(11.5).font_weight(600).text_color(state[1]).child(state[0])));
+  }
+
+  mergeDialog(t) {
+    const { pr, action, error, sending } = this.mergeAsk;
+    const cancel = (cx) => { if (!sending) { this.mergeAsk = null; cx.notify(); } };
+    const head = (this.details.get(keyOf(pr))?.head ?? pr.head ?? "").slice(0, 7);
+    return div().absolute().top(0).left(0).size_full().bg("#00000080").flex().items_center().justify_center()
+      .id("merge-ask-backdrop")
+      .on_mouse_down("left", (_e, cx) => cancel(cx))
+      .child(v_flex().id("merge-ask").w(480).p(18).gap(12).rounded(10).bg(t.chrome).border_1().border_color(t.border).shadow_lg()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(div().text_size(15).font_weight(700).text_color(t.foreground).child(`${action.label}: ${pr.owner}/${pr.repo} #${pr.number}?`))
+        .child(div().text_size(12.5).text_color(t.muted).child(`${pr.title}. ${action.ask}`))
+        .when(["enqueue", "auto", "update"].includes(action.key), (el) => el.child(div().text_size(12).text_color(t.dim)
+          .child(`Only if the branch is still at commit ${head}; if someone pushed since, GitHub refuses and the panel reloads.`)))
+        .when(Boolean(error), (el) => el.child(div().p(8).rounded(6).bg(`${RED}1f`).text_size(12).text_color(RED).child(error ?? "")))
+        .child(h_flex().gap(8).justify_end()
+          .child(this.button("merge-ask-cancel", "Cancel", t, cancel))
+          .child(this.button("merge-ask-send", sending ? "Sending..." : action.label, t, (cx) => this.runMerge(cx),
+            { primary: true, color: action.color ?? t.accent }))));
+  }
+
+  botsRow(pr, t) {
+    const threads = this.details.get(keyOf(pr))?.threads ?? [];
+    const bots = (pr.bots ?? []).map((b) => ({ ...b, open: b.author ? threads.filter((th) => !th.isResolved && th.comments?.nodes?.[0]?.author?.login === b.author).length : 0 }))
+      .filter((b) => b.state || b.open);
+    if (!bots.length) return null;
+    const look = { passed: [GREEN, "passed"], failed: [RED, "failed"], running: [AMBER, "running"], skipped: [null, "skipped"] };
+    return h_flex().gap(6).flex_wrap().items_center().text_size(11.5)
+      .child(div().flex_none().text_size(10.5).font_weight(800).text_color(t.dim).child("BOTS"))
+      .children(bots.map((b) => {
+        const [color, word] = look[b.state] ?? [null, "no check yet"];
+        const tint = color ?? "#8b949e";
+        return h_flex().id(`bot-chip-${b.name}`).flex_none().h(22).px(8).gap(6).items_center().rounded(11)
+          .bg(`${tint}1f`).border_1().border_color(`${tint}66`)
+          .when(Boolean(b.url), (el) => el.cursor_pointer().hover((s) => s.bg(`${tint}33`)).tooltip("Open the check on GitHub")
+            .on_click(() => exec("open", [b.url])))
+          .child(div().font_weight(700).text_color(color ?? t.muted).child(b.name))
+          .child(div().text_color(t.muted).child(b.title || word))
+          .when(b.open > 0, (el) => el.child(div().id(`bot-threads-${b.name}`).flex_none().px(6).rounded(8).bg(`${AMBER}33`).font_weight(700).text_color(AMBER)
+            .cursor_pointer().tooltip("Show them in the Comments tab")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.tab = "comments"; cx.notify(); })
+            .child(`${b.open} open`)));
+      }));
+  }
+
+  labelsRow(pr, live, t) {
+    const labels = live?.labels ?? pr.labels ?? [];
+    const editable = Boolean(live?.canLabel) && live.state === "OPEN";
+    if (!labels.length && !editable) return null;
+    const key = keyOf(pr);
+    const open = this.labelPickerFor === key;
+    const row = h_flex().gap(6).flex_wrap().items_center()
+      .children(labels.map((l) => h_flex().id(`label-${l.name}`).flex_none().h(20).pl(7).pr(editable ? 3 : 7).gap(4).items_center().rounded(10)
+        .bg(`#${l.color}26`).border_1().border_color(`#${l.color}66`)
+        .child(div().text_size(11).font_weight(700).text_color(`#${l.color}`).child(l.name))
+        .when(editable, (el) => el.child(div().id(`label-remove-${l.name}`).flex_none().size(14).rounded_full().cursor_pointer()
+          .flex().items_center().justify_center().text_color(`#${l.color}`).hover((s) => s.bg(`#${l.color}40`))
+          .tooltip(this.changingLabel === l.name ? "Removing..." : "Remove this label")
+          .on_click((_e, cx) => this.changeLabel(pr, l.name, false, cx))
+          .child(svg("mods/workspace-chrome/x.svg").size(9))))))
+      .when(editable, (el) => el.child(h_flex().id("label-add").flex_none().h(20).px(8).gap(4).items_center().rounded(10).cursor_pointer()
+        .border_1().border_dashed().border_color(open ? t.accent : t.border).text_size(11).font_weight(600).text_color(open ? t.accent : t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.toggleLabelPicker(pr, cx))
+        .child(open ? "Done" : "+ Label")));
+    if (!open) return row;
+    const state = this.repoLabels.get(`${pr.owner}/${pr.repo}`);
+    const q = (this.labelSearch.value() ?? "").trim().toLowerCase();
+    const have = new Set(labels.map((l) => l.name));
+    const list = (state?.list ?? []).filter((l) => !have.has(l.name) && (!q || l.name.toLowerCase().includes(q) || (l.description ?? "").toLowerCase().includes(q)));
+    const note = (text, color = t.dim) => div().px(4).py(6).text_size(12).text_color(color).child(text);
+    return v_flex().gap(8).child(row)
+      .child(v_flex().gap(6).p(8).rounded(8).border_1().border_color(t.border).bg(t.raised)
+        .child(h_flex().h(30).px(8).gap(7).items_center().rounded(6).border_1().border_color(t.border).bg(t.background)
+          .child(svg("mods/workspace-chrome/search.svg").size(12).flex_none().text_color(t.dim))
+          .child(div().flex_1().min_w(0).h_full().flex().items_center().child(Input.new(this.labelSearch).h_full().w_full().text_size(12.5).text_color(t.foreground))))
+        .child(state?.loading ? note("Loading the labels...") : state?.error ? note(state.error, RED) : !list.length ? note(q ? `No label matches "${q}".` : "Every label is already on it.")
+          : v_flex().id(`label-candidates-${key}`).max_h(220).overflow_y_scrollbar().children(list.map((l) => h_flex().id(`label-pick-${l.name}`).flex_none().h(30).px(8).gap(8)
+            .items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.changeLabel(pr, l.name, true, cx))
+            .child(div().flex_none().size(10).rounded_full().bg(`#${l.color}`))
+            .child(div().flex_none().text_size(12.5).font_weight(600).text_color(t.foreground).child(l.name))
+            .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(l.description ?? ""))
+            .when(this.changingLabel === l.name, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child("Adding...")))))));
   }
 
   togglePicker(pr, cx) {
@@ -612,6 +838,7 @@ export class ReviewPanel {
     this.file = null;
     if (this.details.get(keyOf(pr))?.head !== pr.head) this.loadDetails(pr, cx);
     this.loadGuide(pr, cx);
+    this.loadOldGuide(pr, cx);
   }
 
   guidePath(pr) {
@@ -634,7 +861,10 @@ export class ReviewPanel {
           .map((f) => ({ ...f, lines: parsePatch(f.patch) }));
         const node = commentsOut.code === 0 ? JSON.parse(commentsOut.stdout).data?.repository?.pullRequest : null;
         const body = node?.body ?? "";
-      const live = node ? { id: node.id, state: node.state, draft: node.isDraft, decision: node.reviewDecision, inQueue: node.isInMergeQueue, autoMerge: Boolean(node.autoMergeRequest) } : null;
+      const live = node ? { id: node.id, state: node.state, draft: node.isDraft, canLabel: node.viewerCanLabel, labels: node.labels?.nodes ?? [],
+        mergeState: node.mergeStateStatus, canUpdate: node.viewerCanUpdateBranch, canAuto: node.viewerCanEnableAutoMerge, canStopAuto: node.viewerCanDisableAutoMerge,
+        base: node.baseRefName, queue: Boolean(node.mergeQueue), queueEntry: node.mergeQueueEntry,
+        method: node.repository?.squashMergeAllowed ? "SQUASH" : node.repository?.mergeCommitAllowed ? "MERGE" : node.repository?.rebaseMergeAllowed ? "REBASE" : null, decision: node.reviewDecision, inQueue: node.isInMergeQueue, autoMerge: Boolean(node.autoMergeRequest) } : null;
         const comments = [
           ...(node?.comments.nodes ?? []).map((c) => ({ ...c, at: c.createdAt, kind: "comment" })),
           ...(node?.reviews.nodes ?? []).filter((r) => r.body || r.state !== "COMMENTED").map((r) => ({ ...r, at: r.submittedAt, kind: "review" })),
@@ -642,9 +872,69 @@ export class ReviewPanel {
         const threads = (node?.reviewThreads.nodes ?? []).filter((th) => th.comments.nodes.length);
         const reviewers = reviewersOf(node).filter((r) => r.name !== pr.author);
         this.details.set(key, { head: pr.head, loading: false, files, comments, threads, body, live, reviewers, runs: runsOf(node), error: null });
+        const reviewed = this.reviewBase(pr, this.details.get(key));
+        if (reviewed) this.loadSince(pr, reviewed, cx);
       } catch (e) {
         this.details.set(key, { head: pr.head, loading: false, files: [], comments: [], threads: [], error: String(e?.message ?? e) });
       }
+      cx.notify();
+    });
+  }
+
+  reviewBase(pr, detail) {
+    const oid = this.myReview(detail)?.commit?.oid;
+    return oid && oid !== pr.head ? oid : null;
+  }
+
+  sinceKey(pr, base) {
+    return `${keyOf(pr)}@${base}..${pr.head}`;
+  }
+
+  loadSince(pr, base, cx) {
+    const key = this.sinceKey(pr, base);
+    if (!base || base === pr.head || this.since.has(key)) return;
+    this.since.set(key, { loading: true });
+    cx.spawn(async (cx) => {
+      const r = await exec("gh", ["api", `repos/${pr.owner}/${pr.repo}/compare/${base}...${pr.head}`, "--jq",
+        "{status, ahead_by, files: [.files[]? | {filename, status, additions, deletions, patch, previous_filename}]}"], { timeout: 60000 });
+      let entry;
+      if (r.code !== 0) entry = /404|not found|no common ancestor/i.test(r.stderr + r.stdout) ? { rewritten: true } : { error: (r.stderr || r.stdout).trim().replace(/^gh: /, "") };
+      else {
+        const d = JSON.parse(r.stdout);
+        entry = d.status === "diverged" ? { rewritten: true } : d.files.length >= 300 ? { capped: true, commits: d.ahead_by }
+          : { commits: d.ahead_by, files: d.files.map((f) => ({ ...f, lines: parsePatch(f.patch) })) };
+      }
+      this.since.set(key, entry);
+      cx.notify();
+    });
+  }
+
+  changedSince(pr, detail, base) {
+    const entry = base ? this.since.get(this.sinceKey(pr, base)) : null;
+    if (!entry?.files) return entry ?? null;
+    const own = new Set((detail?.files ?? []).map((f) => f.filename));
+    return { ...entry, files: entry.files.filter((f) => own.has(f.filename) || own.has(f.previous_filename)) };
+  }
+
+  loadOldGuide(pr, cx) {
+    const key = `${keyOf(pr)}@${pr.head}`;
+    if (this.oldGuides.has(key) || !pr.head) return;
+    const prefix = `${pr.owner}-${pr.repo}-${pr.number}-`;
+    const current = this.guidePath(pr).split("/").pop();
+    const names = [...this.cached].filter((n) => n.startsWith(prefix) && n !== current);
+    if (!names.length) return;
+    this.oldGuides.set(key, null);
+    cx.spawn(async (cx) => {
+      let best = null;
+      for (const name of names) {
+        const path = `${appHome()}/${GUIDE_DIR}/${name}`;
+        try {
+          const guide = JSON.parse(await readFile(path, "utf8"));
+          if (guide?.sections && guide.head && (!best || (guide.made ?? "") > (best.guide.made ?? ""))) best = { guide, path };
+        } catch (_e) {}
+      }
+      this.oldGuides.set(key, best);
+      if (best) this.loadSince(pr, best.guide.head, cx);
       cx.notify();
     });
   }
@@ -796,6 +1086,8 @@ export class ReviewPanel {
       const secs = Math.round((Date.now() - state.started) / 1000);
       return intro(`Writing the guide... ${secs}s`, `Claude (${MODEL}) is reading ${plural(detail.files.length, "file")} and grouping them into sections. This usually takes under a minute.`);
     }
+    const old = !state?.guide && !state?.running ? this.oldGuides.get(`${keyOf(pr)}@${pr.head}`) : null;
+    if (old?.guide) return this.guideBody(pr, detail, old.guide, old.path, t, true);
     if (!state?.guide) {
       const text = `Claude reads this PR's description and diff, splits the change into sections in reading order, and explains why each part exists and what to check. The guide is saved for commit ${pr.head.slice(0, 7)} and made again only after a new push.`;
       return v_flex().flex_none()
@@ -803,15 +1095,31 @@ export class ReviewPanel {
           this.button("guide-generate", "Generate guide", t, (cx) => this.generate(pr, cx), { primary: true, color: PURPLE })))
         .when(Boolean(state?.error), (el) => el.child(div().mx(16).p(10).rounded(6).bg(`${RED}1f`).text_size(12).text_color(RED).child(`The guide failed: ${state.error}`)));
     }
-    const guide = state.guide;
+    return this.guideBody(pr, detail, state.guide, path, t, false);
+  }
+
+  guideBody(pr, detail, guide, path, t, stale) {
     const files = new Map((detail?.files ?? []).map((f) => [f.filename, f]));
+    const base = stale ? guide.head : this.reviewBase(pr, detail);
+    const since = this.changedSince(pr, detail, base);
+    const changed = new Set((since?.files ?? []).map((f) => f.filename));
+    const tag = stale ? "Changed since the guide" : "Changed since your review";
+    const banner = !stale ? null : v_flex().flex_none().gap(8).p(12).rounded(8).bg(`${AMBER}1f`).border_1().border_color(`${AMBER}66`)
+      .child(div().text_size(12.5).font_weight(700).text_color(AMBER).child(`This guide was made for commit ${guide.head.slice(0, 7)}, before the latest push.`))
+      .child(div().text_size(12).text_color(t.muted).child(since?.loading ? "Checking what changed since..."
+        : since?.rewritten ? "The branch was rewritten since (a force push), so its changes can't be matched to this guide."
+        : since?.capped ? `${plural(since.commits ?? 0, "new commit")} since, too many changed files for GitHub to list, so changed files aren't marked.`
+        : since?.files ? `${plural(since.commits ?? 0, "new commit")} since, changing ${plural(since.files.length, "file")} of this PR again; they're marked "${tag}" below.`
+        : since?.error ?? ""))
+      .child(h_flex().gap(8).child(this.button("guide-refresh-stale", "Make a guide for the latest commit", t, (cx) => this.generate(pr, cx), { primary: true, color: PURPLE })));
     return v_flex().flex_none().p(16).gap(14)
+      .when(Boolean(banner), (el) => el.child(banner))
       .child(v_flex().flex_none().gap(8).p(14).rounded(8).bg(`${PURPLE}14`).border_1().border_color(`${PURPLE}55`)
         .child(h_flex().gap(8).items_center()
           .child(div().text_size(10.5).font_weight(800).text_color(PURPLE).child("SUMMARY"))
           .child(div().flex_1())
           .child(this.usageLine(guide, t))
-          .child(this.button("guide-again", "Make again", t, (cx) => { this.guides.delete(path); this.generate(pr, cx); }, { tip: "Write a new guide for this commit" })))
+          .when(!stale, (el) => el.child(this.button("guide-again", "Make again", t, (cx) => { this.guides.delete(path); this.generate(pr, cx); }, { tip: "Write a new guide for this commit" }))))
         .child(div().text_size(13).text_color(t.foreground).child(guide.summary)))
       .children(guide.sections.map((s, i) => {
         const key = `${path}:${i}`;
@@ -835,7 +1143,9 @@ export class ReviewPanel {
             const fileKey = `${path}:${f.filename}`;
             const whole = this.openFiles.has(fileKey);
             const limit = whole ? MAX_FILE_SHOWN : FILE_PREVIEW_LINES;
-            const jump = this.button(`guide-open-${f.filename}`, "Open in Diff", t, (cx) => { this.tab = "diff"; this.file = f.filename; cx.notify(); });
+            const jumpButton = this.button(`guide-open-${f.filename}`, "Open in Diff", t, (cx) => { this.tab = "diff"; this.file = f.filename; cx.notify(); });
+            const jump = changed.has(f.filename) ? h_flex().flex_none().gap(8).items_center()
+              .child(div().flex_none().px(6).rounded(4).bg(`${AMBER}26`).text_size(10.5).font_weight(700).text_color(AMBER).child(tag)).child(jumpButton) : jumpButton;
             return v_flex().flex_none().border_t(1).border_color(t.border)
               .child(this.fileHeader(f, t, jump))
               .when(!f.patch, (x) => x.child(div().px(10).pb(8).text_size(12).text_color(t.dim).child("No text diff: binary or too large to show.")))
@@ -846,12 +1156,33 @@ export class ReviewPanel {
       }));
   }
 
-  diffTab(detail, t) {
-    const files = detail?.files ?? [];
+  diffTab(pr, detail, t) {
+    const all = detail?.files ?? [];
     if (detail?.loading) return div().p(16).text_size(12).text_color(t.dim).child("Loading the diff...");
-    if (!files.length) return div().p(16).text_size(12).text_color(t.dim).child(detail?.error ?? "No changed files.");
-    const hint = this.commentPr ? "Click a line to comment; Shift-click another to cover several." : null;
+    if (!all.length) return div().p(16).text_size(12).text_color(t.dim).child(detail?.error ?? "No changed files.");
+    const base = this.reviewBase(pr, detail);
+    const since = this.changedSince(pr, detail, base);
+    const k = keyOf(pr);
+    const sinceOn = Boolean(base) && (this.sinceView.has(k) ? this.sinceView.get(k) : Boolean(pr.again));
+    const narrowed = sinceOn && Boolean(since?.files?.length);
+    const files = narrowed ? since.files : all;
+    const commentPr = narrowed ? null : this.commentPr;
+    const hint = commentPr ? "Click a line to comment; Shift-click another to cover several."
+      : narrowed ? "Only what changed since your review. Switch to All changes to comment." : null;
     const selected = files.find((f) => f.filename === this.file) ?? files[0];
+    const pill = (id, label, on, onClick) => div().id(id).flex_none().h(26).px(10).flex().items_center().rounded(6).cursor_pointer().text_size(12)
+      .font_weight(on ? 700 : 500).bg(on ? `${t.accent}33` : "#00000000").text_color(on ? t.foreground : t.muted)
+      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => onClick(cx)).child(label);
+    const sinceLabel = !since || since.loading ? "Since your review: checking..."
+      : since.rewritten ? "Since your review: branch rewritten"
+      : since.capped ? "Since your review: too many changes to compare"
+      : since.error ? "Since your review: couldn't compare"
+      : `Since your review on ${base.slice(0, 7)} · ${plural(since.files.length, "file")}`;
+    const bar = !base ? null : h_flex().flex_none().mx(12).mt(10).p(3).gap(3).items_center().rounded(8).bg(t.chrome).border_1().border_color(t.border)
+      .child(pill("diff-all", `All changes · ${plural(all.length, "file")}`, !sinceOn, (cx) => { this.sinceView.set(k, false); this.file = null; cx.notify(); }))
+      .child(pill("diff-since", sinceLabel, sinceOn, (cx) => { this.sinceView.set(k, true); this.file = null; cx.notify(); }))
+      .when(sinceOn && Boolean(since?.rewritten), (el) => el.child(div().px(8).text_size(11.5).text_color(AMBER).child("A force push replaced the commit you reviewed, so this shows all changes.")))
+      .when(sinceOn && Boolean(since?.files) && !since.files.length, (el) => el.child(div().px(8).text_size(11.5).text_color(t.dim).child("None of this PR's files changed since; the new commits only brought in the base branch.")));
     const row = (f) => {
       const on = f === selected;
       const name = f.filename.split("/").pop();
@@ -866,13 +1197,14 @@ export class ReviewPanel {
           .child(div().flex_none().text_size(10.5).text_color(RED).child(`-${f.deletions}`)))
         .when(Boolean(dir), (el) => el.child(div().truncate().text_size(10.5).text_color(t.dim).child(dir)));
     };
-    return h_flex().flex_1().min_h(0).items_start().p(12).gap(10).h_full()
+    const body = h_flex().flex_1().min_h(0).items_start().p(12).gap(10).h_full()
       .child(v_flex().w(280).flex_none().h_full().min_h(0).id("review-files").overflow_y_scrollbar().gap(2).pr(6).children(files.map(row)))
       .child(v_flex().flex_1().min_w(0).h_full().min_h(0).rounded(8).border_1().border_color(t.border).bg(t.background)
         .child(div().flex_none().border_b(1).border_color(t.border).child(this.fileHeader(selected, t, hint ? div().flex_none().text_size(11).text_color(t.dim).child(hint) : null)))
         .child(v_flex().id(`review-patch-${selected.filename}`).flex_1().min_h(0).overflow_y_scrollbar()
           .when(!selected.patch, (el) => el.child(div().p(10).text_size(12).text_color(t.dim).child("No text diff: binary or too large to show.")))
-          .when(Boolean(selected.patch), (el) => el.child(this.patchLines(selected.lines, MAX_PATCH_LINES, t, null, this.lineExtras(this.commentPr, selected.filename, t))))));
+          .when(Boolean(selected.patch), (el) => el.child(this.patchLines(selected.lines, MAX_PATCH_LINES, t, null, this.lineExtras(commentPr, selected.filename, t))))));
+    return bar ? v_flex().flex_1().min_h(0).h_full().child(bar).child(body) : body;
   }
 
   commentCard(c, t, where) {
@@ -1066,6 +1398,9 @@ export class ReviewPanel {
         .when(!listed && !closed, (el) => el.child(div().flex_none().text_color(t.dim).child("No longer waiting on your review")))
         .when(Boolean(mineInfo), (el) => el.child(div().id("review-mine").flex_none().px(6).rounded(4).bg(`${mineInfo?.[1] ?? "#8b949e"}26`).font_weight(700)
           .text_color(mineInfo?.[1] ?? t.muted).tooltip(`Your latest review, ${ago(mine.at)}`).child(mineInfo?.[0] ?? ""))))
+      .when(Boolean(this.botsRow(pr, t)), (el) => el.child(this.botsRow(pr, t)))
+      .when(Boolean(this.labelsRow(pr, live, t)), (el) => el.child(this.labelsRow(pr, live, t)))
+      .when(Boolean(this.mergeRow(pr, live, t)), (el) => el.child(this.mergeRow(pr, live, t)))
       .when(!canReview && pr.yours && queued > 0, (el) => el.child(h_flex().gap(6).items_center()
         .child(this.button("review-post-own", `Post ${plural(queued, "comment")}`, t, (cx) => this.ask(pr, "COMMENT", cx), { primary: true, color: t.accent }))))
       .when(canReview, (el) => el.child(h_flex().gap(6).items_center()
@@ -1075,7 +1410,7 @@ export class ReviewPanel {
         .when(queued > 0, (row) => row.child(div().text_size(11.5).text_color(AMBER).child(`${plural(queued, "line comment")} waiting to go with your review`)))
         .when(Boolean(detail?.head) && detail.head !== pr.head, (row) => row.child(div().text_size(11.5).text_color(AMBER).child("New commits since this diff loaded; it's reloading.")))));
     const body = this.tab === "diff"
-      ? v_flex().flex_1().min_h(0).child(this.diffTab(detail, t))
+      ? v_flex().flex_1().min_h(0).child(this.diffTab(pr, detail, t))
       : v_flex().id(`review-scroll-${this.tab}-${keyOf(pr)}`).flex_1().min_h(0).overflow_y_scrollbar()
         .child(this.tab === "guide" ? this.guideTab(pr, detail, t) : this.tab === "checks" ? div().p(16).child(checks ? checks.draw() : this.runsList(pr, detail, t))
           : this.tab === "reviewers" ? div().p(16).child(this.reviewersRow(pr, detail, t, pr.yours && !closed)) : this.commentsTab(detail, t));
@@ -1104,7 +1439,8 @@ export class ReviewPanel {
         const info = REVIEWER_STATES[p.state] ?? { label: p.state, color: null, icon: "mods/workspace-chrome/minus.svg" };
         const color = info.color ?? t.muted;
         const label = p.state === "PENDING" && p.again ? "Asked again" : info.label;
-        const when = p.state === "PENDING" ? (p.again ? "requested again" : "requested") : ago(p.at);
+        const when = p.state === "PENDING" ? `${p.again ? "asked again" : "asked"}${p.askedAt ? ` ${ago(p.askedAt)}` : ""}` : ago(p.at);
+        const waitColor = p.state === "PENDING" && p.askedAt ? ageColor(p.askedAt) : null;
         const tags = [p.codeOwner ? ["Code owner", OWNER_COLOR] : null, p.team ? ["Team", null] : null, p.bot ? ["Bot", null] : null].filter(Boolean);
         const later = p.commentedSince ? `, and commented ${ago(p.commentedSince)}` : "";
         return h_flex().id(`reviewer-${p.name}`).h(40).px(12).gap(10).items_center()
@@ -1115,7 +1451,7 @@ export class ReviewPanel {
           .children(tags.map(([tag, tint]) => div().flex_none().px(6).py(1).rounded(4).text_size(10.5).font_weight(700)
             .bg(tint ? `${tint}26` : t.raised).border_1().border_color(tint ? `${tint}66` : t.border).text_color(tint ?? t.muted).child(tag)))
           .child(div().flex_1())
-          .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${when}${later}`))
+          .child(div().flex_none().text_size(11.5).font_weight(waitColor ? 700 : 400).text_color(waitColor ?? t.dim).child(`${when}${later}`))
           .when(editable && p.requested && !p.bot, (el) => {
             const who = { kind: p.team ? "team" : "user", name: p.team ? p.slug : p.name };
             const busy = this.changingReviewer === `${who.kind}:${who.name}`;

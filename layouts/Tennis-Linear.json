@@ -218,7 +218,12 @@
           "content": {
             "mod": "github-prs",
             "props": {
-              "linear": true
+              "linear": true,
+              "bots": [
+                { "name": "CodeRabbit", "check": "CodeRabbit", "author": "coderabbitai" },
+                { "name": "Sonar", "check": "SonarCloud Code Analysis" },
+                { "name": "Trivy", "check": "Scan PR changes" }
+              ]
             }
           }
         },
