@@ -305,7 +305,7 @@ export default class GitHub extends View {
   }
 
   needsFix(row) {
-    return !row.draft && (this.conflicting(row) || this.failing(row));
+    return this.conflicting(row) || this.failing(row);
   }
 
   pollMentions(cx) {
@@ -600,13 +600,20 @@ export default class GitHub extends View {
   }
 
   fixWithClaude(row, reasons) {
-    const what = [
+    const what = reasons.thread ? [this.threadTask(reasons.thread)] : [
       reasons.conflicts ? "it has merge conflicts with its base branch: merge the base branch into it and resolve them" : null,
       reasons.failing ? `its checks are failing: read the failed jobs with gh pr checks ${row.number} and gh run view --log-failed, then fix the cause` : null,
     ].filter(Boolean);
     const prompt = `Pull request ${row.owner}/${row.repo}#${row.number} (branch ${row.branch}) needs fixing: ${what.join("; and ") || "check why it can't merge"}. `
-      + "Work on this branch, run the relevant tests, and show me the change before you commit or push.";
-    const name = `Fix #${row.number}`;
+      + "Work on this branch, and validate your own change before showing it to me: "
+      + "1. Confirm the problem first: a failing test, the failed job's error, or the code the comment points at. If it isn't real, stop and tell me why. "
+      + "2. Fix the cause, not the symptom. "
+      + "3. Run the relevant tests, lint and type checks, and confirm the problem is gone and nothing else broke. "
+      + "4. Re-read your whole diff against the problem, then run /code-review on it and fix what it finds. "
+      + "5. Tell me what you checked and the results, including anything you couldn't verify, and show me the change. "
+      + "Don't commit or push until I say so."
+      + (reasons.thread ? this.threadReply(reasons.thread) : "");
+    const name = reasons.thread ? `Fix #${row.number} ${reasons.thread.path.split("/").pop()}` : `Fix #${row.number}`;
     const argv = ["claude", prompt];
     const repo = (shared(WORKTREES_KEY)?.repos ?? []).find((r) => r.slug === `${row.owner}/${row.repo}`);
     const checkout = repo?.checkouts?.find((c) => c.branch === row.branch && !c.missing);
@@ -633,6 +640,21 @@ export default class GitHub extends View {
       openOverlay({ mod: "worktree", kind: "dialog", width: 440, height: 260, props: { folder: repo.main, branch: row.branch, tab: name, argv } });
       run("layout.select", TERMINALS);
     });
+  }
+
+  threadTask(th) {
+    const comments = th.comments.nodes.map((c) => `${c.author?.login ?? "ghost"} wrote:\n${c.body ?? ""}`).join("\n\n");
+    const where = th.line ? `${th.path} line ${th.line}` : `${th.path} (outdated, was line ${th.originalLine ?? "unknown"})`;
+    return `a review thread on ${where} raises a problem. Check whether it is right; if it is, fix it, and if it is not, tell me why. The thread:\n\n${comments}\n\n`;
+  }
+
+  threadReply(th) {
+    const mutation = "mutation($id: ID!, $body: String!) { addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $id, body: $body }) { comment { url } } }";
+    return " Then reply to the thread. With the change, also show me the reply you will post. "
+      + "Once I say to commit and push and the push is done, post it; if the comment turned out wrong, post the reply once I agree with you. "
+      + "The reply says what changed and the commit sha, or why nothing needed changing; brief and plain, all lowercase, no apostrophes (thats, cant), code names keep their case. "
+      + `Post it with: gh api graphql -f query='${mutation}' -f id=${th.id} -f body='<reply>'. `
+      + "Don't resolve the thread: the reviewer resolves it.";
   }
 
   copyBranch(row) {

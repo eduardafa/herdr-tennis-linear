@@ -392,7 +392,7 @@ export class ReviewPanel {
       : live.mergeState === "CLEAN" ? ["Ready to merge", GREEN]
       : null;
     const reasons = { conflicts: live.mergeState === "DIRTY", failing: Boolean(pr.checks?.failed) };
-    const fixable = !live.draft && (reasons.conflicts || reasons.failing) && Boolean(this.fixWithClaude);
+    const fixable = (reasons.conflicts || reasons.failing) && Boolean(this.fixWithClaude);
     if (!actions.length && !state && !fixable) return null;
     return h_flex().gap(6).flex_wrap().items_center()
       .children(actions.map((a) => this.button(`merge-${a.key}`, a.label, t, (cx) => { this.mergeAsk = { pr, action: a, error: null }; cx.notify(); },
@@ -613,6 +613,21 @@ export class ReviewPanel {
       .child(busy ? (th.isResolved ? "Unresolving..." : "Resolving...") : th.isResolved ? "Unresolve" : "Resolve conversation");
   }
 
+  threadActions(th, t) {
+    const pr = this.commentPr;
+    if (!pr) return null;
+    const fixable = pr.yours && !th.isResolved && Boolean(this.fixWithClaude);
+    return h_flex().flex_none().gap(6).items_center()
+      .when(fixable, (el) => el.child(div().id(`fix-th-${th.id}`).flex_none().h(22).px(8).flex().items_center().rounded(5).text_size(11).font_weight(600)
+        .border_1().border_color(`${t.accent}80`).text_color(t.accent).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip("Open this branch's worktree with a new Claude session told to check and fix what this thread raises")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); this.fixWithClaude(pr, { thread: th }); })
+        .child("Fix with Claude")))
+      .child(this.resolveButton(th, t));
+  }
+
   startEdit(c, cx) {
     this.editing = { id: c.id, kind: c.pendingOf ? "pending" : c.kind === "comment" ? "comment" : "line", pr: c.pendingOf ?? this.commentPr, error: null };
     this.editBox.set_value(c.body ?? "");
@@ -815,7 +830,7 @@ export class ReviewPanel {
         h_flex().gap(8).items_center()
           .when(Boolean(this.deleteControl(c, t)), (el) => el.child(this.deleteControl(c, t)))
           .child(div().text_size(10.5).text_color(t.dim).child(ago(c.createdAt))), this.editArea(c, t))),
-        h_flex().flex_none().mx(10).mb(4).justify_end().font_family(".SystemUIFont").child(this.resolveButton(th, t))]))
+        h_flex().flex_none().mx(10).mb(4).justify_end().font_family(".SystemUIFont").child(this.threadActions(th, t))]))
       .children(pending.map((c) => note(`ln-pend-${c.id}`, c.start ? `You, pending, ${this.rangeText(c)}` : "You, pending", c.body, `${AMBER}99`,
         this.editing?.id === c.id ? null : h_flex().gap(4).items_center()
           .child(this.smallButton(`ln-edit-${c.id}`, t, (cx) => this.startEdit({ ...c, pendingOf: extras.pr }, cx), { icon: "mods/workspace-chrome/square-pen.svg", tip: "Edit" }))
@@ -1295,7 +1310,7 @@ export class ReviewPanel {
       .when(Boolean(context(th)), (el) => el.child(context(th)))
       .child(v_flex().flex_none().gap(6).when(th.isResolved, (el) => el.opacity(0.6))
         .children(th.comments.nodes.map((c, i) => this.commentCard(c, t, i === 0 ? `${th.path}${th.line ? `:${th.line}` : ""}${th.isResolved ? " (resolved)" : ""}` : null))))
-      .when(Boolean(this.resolveButton(th, t)), (el) => el.child(h_flex().justify_end().child(this.resolveButton(th, t))));
+      .when(Boolean(this.threadActions(th, t)), (el) => el.child(h_flex().justify_end().child(this.threadActions(th, t))));
     const heading = (text, n) => h_flex().flex_none().mt(6).gap(6).items_center()
       .child(div().text_size(10.5).font_weight(800).text_color(t.dim).child(text))
       .child(div().text_size(10.5).text_color(t.dim).child(String(n)));
