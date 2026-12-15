@@ -18,8 +18,8 @@ const RED = "#f85149";
 const AMBER = "#d29922";
 const PURPLE = "#a371f7";
 const REVIEW_TABS = [
-  { key: "guide", label: "Guide" },
   { key: "diff", label: "Diff" },
+  { key: "description", label: "Description" },
   { key: "comments", label: "Comments" },
 ];
 const COMMENTS_QUERY = `query($owner: String!, $repo: String!, $number: Int!) {
@@ -88,6 +88,21 @@ const ageColor = (iso) => {
   const hours = (Date.now() - new Date(iso).getTime()) / 3600000;
   return hours >= 48 ? RED : hours >= 24 ? AMBER : null;
 };
+
+const TASK = /^(\s*)[-*+] (?:\[( |x|X)\]|([\u2610\u2611\u2612])) (.*)$/;
+
+function taskBlocks(text) {
+  const blocks = [];
+  let fence = false;
+  for (const line of text.split("\n")) {
+    if (/^\s*(```|~~~)/.test(line)) fence = !fence;
+    const m = !fence && line.match(TASK);
+    if (m) blocks.push({ task: true, indent: Math.floor(m[1].replace(/\t/g, "  ").length / 2), done: m[3] ? m[3] !== "\u2610" : m[2] !== " ", text: m[4] });
+    else if (blocks.length && !blocks[blocks.length - 1].task) blocks[blocks.length - 1].text += `\n${line}`;
+    else blocks.push({ task: false, text: line });
+  }
+  return blocks.filter((b) => b.task || b.text.trim());
+}
 
 function reviewersOf(node) {
   const people = new Map();
@@ -226,7 +241,7 @@ const EVENTS = {
 
 export class ReviewPanel {
   constructor() {
-    this.tab = "guide";
+    this.tab = "diff";
     this.details = new Map();
     this.guides = new Map();
     this.cached = new Set();
@@ -794,7 +809,7 @@ export class ReviewPanel {
         .when(Boolean(extra), (el) => el.child(extra)))
       .child(div().flex_none().w_full().px(10).py(7)
         .when(Boolean(editing), (el) => el.child(editing))
-        .when(!editing, (el) => el.child(div().w_full().text_size(12.5).text_color(t.foreground).child(TextView.markdown(`${id}-body`, text).selectable(true)))));
+        .when(!editing, (el) => el.child(div().w_full().text_size(12.5).text_color(t.foreground).child(this.richBody(`${id}-body`, text, t)))));
     return v_flex().flex_none().py(2)
       .children(threads.flatMap((th) => [...th.comments.nodes.map((c) => note(`ln-th-${c.id}`, c.author?.login ?? "ghost", c.body ?? "", null,
         h_flex().gap(8).items_center()
@@ -1010,17 +1025,16 @@ export class ReviewPanel {
 
   usageLine(guide, t) {
     const u = guide.usage;
-    if (!u) return div().text_size(11).text_color(t.dim).child(`Made by Claude ${ago(guide.made)}, cost not recorded`);
+    if (!u) return div().text_size(11).text_color(t.dim).child(`Made by Claude ${ago(guide.made)}, usage not recorded`);
     const tip = [
       `Model: ${u.model}`,
       `Input: ${u.input.toLocaleString()} tokens (${u.cacheWrite.toLocaleString()} written to cache, ${u.cacheRead.toLocaleString()} read from cache, ${u.fresh.toLocaleString()} uncached)`,
       `Output: ${u.output.toLocaleString()} tokens`,
-      `Cost: $${u.cost.toFixed(4)}, ${Math.round(u.ms / 1000)}s`,
+      `About ${dollars(u.cost)} at API prices. On a Claude subscription it counts toward your plan's usage limits instead of being billed.`,
     ].join("\n");
     return h_flex().id("guide-usage").gap(8).items_center().text_size(11).text_color(t.dim).tooltip(tip)
       .child(div().child(`Made by Claude ${ago(guide.made)}`))
-      .child(div().child(`${tokens(u.input)} in, ${tokens(u.output)} out`))
-      .child(div().font_weight(700).text_color(t.muted).child(dollars(u.cost)))
+      .child(div().font_weight(700).text_color(t.muted).child(`${tokens(u.input)} in, ${tokens(u.output)} out`))
       .child(div().child(`${Math.round(u.ms / 1000)}s`));
   }
 
@@ -1207,6 +1221,38 @@ export class ReviewPanel {
     return bar ? v_flex().flex_1().min_h(0).h_full().child(bar).child(body) : body;
   }
 
+  richBody(id, text, t) {
+    const blocks = taskBlocks(text);
+    const tasks = blocks.filter((b) => b.task);
+    if (!tasks.length) return TextView.markdown(id, text).selectable(true);
+    const done = tasks.filter((b) => b.done).length;
+    return v_flex().w_full().gap(6)
+      .child(h_flex().flex_none().gap(8).items_center()
+        .child(div().w(90).h(5).rounded(3).bg(t.hover).child(div().h_full().rounded(3).bg(GREEN).w(Math.round((90 * done) / tasks.length))))
+        .child(div().text_size(11.5).font_weight(700).text_color(done === tasks.length ? GREEN : t.muted).child(`${done} of ${tasks.length} done`)))
+      .children(blocks.map((b, i) => (!b.task ? TextView.markdown(`${id}-${i}`, b.text).selectable(true)
+        : h_flex().flex_none().w_full().pl(b.indent * 18).gap(8).items_start()
+          .child(div().flex_none().mt(1).size(16).rounded(4).flex().items_center().justify_center()
+            .when(b.done, (el) => el.bg(GREEN).border_1().border_color(GREEN).child(svg("mods/workspace-chrome/check.svg").size(12).text_color("#0d1117")))
+            .when(!b.done, (el) => el.border_2().border_color(t.muted)))
+          .child(div().flex_1().min_w(0).text_color(b.done ? t.muted : t.foreground).child(TextView.markdown(`${id}-${i}`, b.text).selectable(true))))));
+  }
+
+  descriptionTab(pr, detail, t) {
+    const note = (text) => div().p(16).text_size(12.5).text_color(t.dim).child(text);
+    if (!detail || detail.loading) return note("Loading the description...");
+    const body = (detail.body ?? "").replace(/<!--[\s\S]*?-->/g, "").trim();
+    if (!body) return note(detail.error ? "Couldn't load this pull request." : "No description.");
+    return div().p(16).child(v_flex().rounded(8).border_1().border_color(t.border).bg(t.background)
+      .child(h_flex().flex_none().px(12).py(6).gap(8).items_center().rounded_tl(8).rounded_tr(8).bg(t.chrome).border_b(1).border_color(t.border)
+        .child(div().flex_none().text_size(11.5).font_weight(800).text_color(t.accent).child(pr.yours ? "You" : pr.author))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(`opened ${ago(pr.createdAt)}`))
+        .child(div().flex_1())
+        .child(this.button("description-github", "Edit on GitHub", t, () => exec("open", [pr.url])))
+      )
+      .child(div().flex_none().px(14).py(12).w_full().text_size(13).text_color(t.foreground).child(this.richBody(`pr-body-${keyOf(pr)}`, body, t))));
+  }
+
   commentCard(c, t, where) {
     const bot = isBot(c.author);
     const open = !bot || this.openComments.has(c.id);
@@ -1226,7 +1272,7 @@ export class ReviewPanel {
         .when(Boolean(c.at ?? c.createdAt), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(ago(c.at ?? c.createdAt)))))
       .when(Boolean(this.editArea(c, t)), (el) => el.child(div().flex_none().px(12).py(10).w_full().child(this.editArea(c, t))))
       .when(!this.editArea(c, t) && open && Boolean(body.trim()), (el) => el.child(div().flex_none().px(12).py(10).w_full().text_size(12.5).text_color(t.foreground)
-        .child(TextView.markdown(`review-body-${c.id}`, body).selectable(true))));
+        .child(this.richBody(`review-body-${c.id}`, body, t))));
   }
 
   commentsTab(detail, t) {
@@ -1356,14 +1402,15 @@ export class ReviewPanel {
       reviewers: detail?.reviewers?.length ? String(detail.reviewers.length) : "",
     };
     const tabs = h_flex().flex_none().px(16).gap(4).items_end().border_b(1).border_color(t.border)
-      .children([...REVIEW_TABS, { key: "reviewers", label: "Reviewers" }, { key: "checks", label: "Checks" }].map((tab) => {
+      .children([...REVIEW_TABS, { key: "reviewers", label: "Reviewers" }, { key: "checks", label: "Checks" }, { key: "guide", label: "Guide" }].map((tab) => {
         const on = this.tab === tab.key;
         return h_flex().id(`review-tab-${tab.key}`).flex_none().px(12).py(8).gap(6).items_center().cursor_pointer()
           .border_b(2).border_color(on ? t.accent : `${t.background}00`)
           .hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => { this.tab = tab.key; cx.notify(); })
           .child(div().text_size(12.5).font_weight(on ? 700 : 500).text_color(on ? t.foreground : t.muted).child(tab.label))
-          .when(Boolean(counts[tab.key]), (el) => el.child(div().text_size(11).text_color(t.dim).child(counts[tab.key])));
+          .when(tab.key === "checks" && Boolean(this.checksBadge(pr, detail, t)), (el) => el.child(this.checksBadge(pr, detail, t)))
+          .when(tab.key !== "checks" && Boolean(counts[tab.key]), (el) => el.child(div().text_size(11).text_color(t.dim).child(counts[tab.key])));
       }))
       .child(div().flex_1())
       .when(this.usage.length > 0, (el) => el.child(this.spentLabel(t)));
@@ -1413,7 +1460,8 @@ export class ReviewPanel {
       ? v_flex().flex_1().min_h(0).child(this.diffTab(pr, detail, t))
       : v_flex().id(`review-scroll-${this.tab}-${keyOf(pr)}`).flex_1().min_h(0).overflow_y_scrollbar()
         .child(this.tab === "guide" ? this.guideTab(pr, detail, t) : this.tab === "checks" ? div().p(16).child(checks ? checks.draw() : this.runsList(pr, detail, t))
-          : this.tab === "reviewers" ? div().p(16).child(this.reviewersRow(pr, detail, t, pr.yours && !closed)) : this.commentsTab(detail, t));
+          : this.tab === "reviewers" ? div().p(16).child(this.reviewersRow(pr, detail, t, pr.yours && !closed))
+          : this.tab === "description" ? this.descriptionTab(pr, detail, t) : this.commentsTab(detail, t));
     return v_flex().id("review-panel").flex_1().min_w(0).h_full().min_h(0).rounded(10).bg(t.background).border_1().border_color(t.border)
       .child(header).child(tabs).child(body);
   }
@@ -1494,6 +1542,23 @@ export class ReviewPanel {
     });
   }
 
+  checksBadge(pr, detail, t) {
+    const runs = detail?.runs;
+    const tally = runs?.length
+      ? { failed: runs.filter((r) => r.group === "failed").length, running: runs.filter((r) => r.group === "running").length,
+          passed: runs.filter((r) => r.group === "passed").length, skipped: runs.filter((r) => r.group === "skipped").length }
+      : pr.checks ? { failed: pr.checks.failed, running: pr.checks.running, passed: pr.checks.passed, skipped: pr.checks.skipped } : null;
+    if (!tally || tally.failed + tally.running + tally.passed === 0) return null;
+    const [color, icon, text, tip] = tally.failed
+      ? [RED, "x", String(tally.failed), `${plural(tally.failed, "check")} failing${tally.running ? `, ${tally.running} running` : ""}`]
+      : tally.running ? [AMBER, "clock", String(tally.running), `${plural(tally.running, "check")} running, ${tally.passed} passed so far`]
+      : [GREEN, "check", String(tally.passed), `All ${plural(tally.passed, "check")} passed${tally.skipped ? ` (${tally.skipped} skipped)` : ""}`];
+    return h_flex().id("checks-tab-badge").flex_none().h(18).px(6).gap(4).items_center().rounded(9).bg(`${color}26`).border_1().border_color(`${color}66`)
+      .tooltip(tip)
+      .child(svg(`mods/workspace-chrome/${icon}.svg`).size(11).text_color(color))
+      .child(div().text_size(11).font_weight(800).text_color(color).child(text));
+  }
+
   runsLabel(runs) {
     if (!runs?.length) return "";
     const running = runs.filter((r) => r.group === "running").length;
@@ -1562,10 +1627,11 @@ export class ReviewPanel {
     const month = new Date().toISOString().slice(0, 7);
     const now = this.usage.filter((u) => (u.made ?? "").startsWith(month));
     const monthCost = now.reduce((n, u) => n + (u.cost ?? 0), 0);
+    const monthIo = now.reduce((n, u) => n + (u.input ?? 0) + (u.output ?? 0), 0);
     const io = this.usage.reduce((n, u) => n + (u.input ?? 0) + (u.output ?? 0), 0);
     return div().id("review-spent").flex_none().pb(8).text_size(11).text_color(t.dim)
-      .tooltip(`${plural(this.usage.length, "guide")} made in all, ${tokens(io)} tokens, ${dollars(total)}`)
-      .child(`Guides this month: ${now.length}, ${dollars(monthCost)}`);
+      .tooltip(`This month: about ${dollars(monthCost)} at API prices. In all: ${plural(this.usage.length, "guide")}, ${tokens(io)} tokens, about ${dollars(total)} at API prices.\nOn a Claude subscription, guides count toward your plan's usage limits instead of being billed.`)
+      .child(`Guides this month: ${now.length} · ${tokens(monthIo)} tokens`);
   }
 }
 

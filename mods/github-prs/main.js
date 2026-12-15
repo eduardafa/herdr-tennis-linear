@@ -212,6 +212,7 @@ export default class GitHub extends View {
     this.review = new ReviewPanel();
     this.handle = cx.focus_handle();
     this.cursorId = null;
+    this.listHidden = localStorage.getItem("github.listHidden") === "1";
     this.review.requestRefresh = (cx) => { this.refresh(cx); this.refreshChecks(cx); };
     this.review.fixWithClaude = (row, reasons) => this.fixWithClaude(row, reasons);
     this.openRow = null;
@@ -553,7 +554,7 @@ export default class GitHub extends View {
     const rows = this.tabRows("merged");
     if (!rows.length) return div().py(14).text_size(12.5).text_color(t.dim).child(this.repoFilter && this.merged.length ? `Nothing merged in ${this.repoFilter.split("/")[1]}.` : TABS[2].empty);
     const releases = Boolean(shared(RELEASES_KEY)?.pipelines?.length);
-    return v_flex().pt(14).pb(20).gap(8)
+    return v_flex().pt(this.openRow ? 0 : 14).pb(20).gap(8)
       .when(!releases && !this.openRow && props()?.linear === true, (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Release state shows when the Releases page has loaded its pipelines.")))
       .children(rows.map((row) => this.mergedRow(row, t, Boolean(this.openRow))));
   }
@@ -868,7 +869,7 @@ export default class GitHub extends View {
       .child(div().flex_none().w_full().pl(13).child(this.checks.details(ci, Date.now(), t)));
   }
 
-  repoGroup(name, rows, kind, t) {
+  repoGroup(name, rows, kind, t, first = false) {
     const splitBots = kind === "reviews";
     const people = splitBots ? rows.filter((row) => !row.bot) : rows;
     const bots = splitBots ? rows.filter((row) => row.bot) : [];
@@ -876,7 +877,7 @@ export default class GitHub extends View {
     const folded = this.foldedRepos.has(key);
     const botsOpen = this.openBots.has(key);
     const owned = rows.filter((row) => row.codeOwner).length;
-    return v_flex().flex_none().mt(14).p(12).gap(8).rounded(10).bg(t.chrome).border_1().border_color(t.border)
+    return v_flex().flex_none().mt(first ? 0 : 14).p(12).gap(8).rounded(10).bg(t.chrome).border_1().border_color(t.border)
       .child(h_flex().id(`repo-${key}`).gap(8).items_center().cursor_pointer()
         .on_click((_e, cx) => this.toggle(this.foldedRepos, key, "github.foldedRepos", cx))
         .child(svg(PR_ICON).size(13).text_color(t.accent))
@@ -947,6 +948,10 @@ export default class GitHub extends View {
       const why = this.failingOnly && tab.key === "mine" ? "None of your PRs has merge conflicts or failing checks."
         : this.repoFilter && this.data[tab.key].length ? `Nothing here in ${this.repoFilter.split("/")[1]}.` : tab.empty;
       return div().py(14).text_size(12.5).text_color(t.dim).child(why);
+    }
+    if (this.openRow) {
+      const repos = this.groups(rows).flatMap((g) => g.repos);
+      return v_flex().pb(20).children(repos.map(([name, list], i) => this.repoGroup(name, list, tab.key, t, i === 0)));
     }
     return v_flex().pb(20).children(this.groups(rows).map(({ owner, repos: ordered, count }) => {
       return v_flex().flex_none()
@@ -1099,8 +1104,19 @@ export default class GitHub extends View {
         const row = this.openRow;
         const ci = this.checksFor(row);
         const checks = row.yours || this.data?.mine.some((r) => r.id === row.id) ? ci : null;
-        return el.child(h_flex().flex_1().min_h(0).mt(8).px(20).pb(14).gap(12).items_start()
-          .child(v_flex().id("github-list").w(440).flex_none().h_full().min_h(0).overflow_y_scrollbar().child(this.body(t)))
+        const hidden = this.listHidden;
+        return el.child(h_flex().flex_1().min_h(0).mt(8).px(20).pb(14).gap(6).items_start()
+          .when(!hidden, (row) => row.child(v_flex().id("github-list").w(440).flex_none().h_full().min_h(0).overflow_y_scrollbar().child(this.body(t))))
+          .child(v_flex().id("github-list-toggle").flex_none().w(22).h_full().pt(12).gap(8).items_center().rounded(6).cursor_pointer()
+            .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(hidden ? "Show the pull request list" : "Hide the pull request list")
+            .on_click((_e, cx) => {
+              this.listHidden = !hidden;
+              localStorage.setItem("github.listHidden", this.listHidden ? "1" : "0");
+              cx.notify();
+            })
+            .child(svg("mods/workspace-chrome/panel-left.svg").size(13))
+            .child(svg(`mods/workspace-chrome/chevron-${hidden ? "right" : "left"}.svg`).size(12)))
           .child(this.review.panel(row, t, (cx) => { this.openRow = null; cx.notify(); }, props()?.linear === true,
             checks ? { label: this.checks.summary(checks).text, draw: () => this.checks.details(checks, Date.now(), t) } : null,
             [...(this.data?.mine ?? []), ...(this.data?.reviews ?? [])].some((r) => r.id === row.id))));
