@@ -1001,7 +1001,8 @@ export default class PostIts extends View {
   }
 
   toggleDone(note, cx) {
-    if (this.editing === note.id) this.editing = null;
+    const inEditor = this.editing === note.id;
+    if (inEditor && !editorRole()) this.editing = null;
     const finishing = !note.done;
     const next = finishing && note.repeat ? { ...note, id: newId(), due: nextDue(note), done: false, doneAt: null, created: today(), createdAt: Date.now() } : null;
     this.change(cx, (notes) => [
@@ -1009,6 +1010,7 @@ export default class PostIts extends View {
       ...(next ? [next] : []),
     ]);
     if (next) this.offerUndo(`Next one is due ${dueLabel(next.due).toLowerCase()}`, null, cx);
+    if (inEditor && editorRole()) this.stopEditing(cx);
   }
 
   offerUndo(message, restore, cx) {
