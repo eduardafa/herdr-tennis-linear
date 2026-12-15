@@ -73,6 +73,26 @@ const DETAIL_QUERY = `query($id: String!) { issue(id: $id) {
 const SET_STATE = `mutation($id: String!, $stateId: String!) { issueUpdate(id: $id, input: { stateId: $stateId }) { success } }`;
 const ASSIGN = `mutation($id: String!, $assigneeId: String!) { issueUpdate(id: $id, input: { assigneeId: $assigneeId }) { success } }`;
 const UNASSIGN = `mutation($id: String!) { issueUpdate(id: $id, input: { assigneeId: null }) { success } }`;
+const PROJECT_REFRESH_MS = 300000;
+const HEALTH = { onTrack: { label: "On track", color: GREEN }, atRisk: { label: "At risk", color: AMBER }, offTrack: { label: "Off track", color: RED } };
+const PROJECT_TYPE_ORDER = { started: 0, planned: 1, backlog: 2, completed: 3, canceled: 4 };
+const INITIATIVE_ORDER = { Active: 0, Planned: 1, Proposed: 2, Completed: 3 };
+const NO_INITIATIVE = "none";
+const PROJECT_FIELDS = `id name color url status { name type color position } progress health targetDate startDate
+  lead { name isMe } members(first: 8) { nodes { isMe } } teams(first: 6) { nodes { id key } } initiatives(first: 4) { nodes { id name } }`;
+const PROJECTS_QUERY = `query { projects(first: 150, filter: { state: { nin: ["completed", "canceled"] } }) { nodes { ${PROJECT_FIELDS} } pageInfo { hasNextPage } } }`;
+const INITIATIVES_QUERY = `query { initiatives(first: 100) { nodes { id name color url status targetDate health sortOrder owner { name isMe } } } }`;
+const PROJECT_DETAIL_QUERY = `query($id: String!) { project(id: $id) {
+  ${PROJECT_FIELDS} description content
+  lastUpdate { body health createdAt user { name } }
+  projectMilestones(first: 25) { nodes { id name targetDate progress sortOrder } }
+  issues(first: 250, filter: { state: { type: { nin: ["canceled", "duplicate"] } } }) { nodes { id identifier title url priority state { name type color } assignee { name isMe } } pageInfo { hasNextPage } }
+} }`;
+const INITIATIVE_DETAIL_QUERY = `query($id: String!) { initiative(id: $id) {
+  id name color url status targetDate health owner { name isMe } description content
+  lastUpdate { body health createdAt user { name } }
+  projects(first: 50) { nodes { id name color progress health targetDate status { name type color position } lead { name isMe } } }
+} }`;
 const ADD_COMMENT = `mutation($issueId: String!, $body: String!) { commentCreate(input: { issueId: $issueId, body: $body }) { success } }`;
 
 const watching = () => props()?.role === "watch";
@@ -101,6 +121,21 @@ async function linear(query, variables) {
   const body = await response.json();
   if (!response.ok || body.errors) throw new Error(body.errors?.[0]?.message ?? `Linear answered ${response.status}`);
   return body.data;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function shortDate(iso) {
+  if (!iso) return "";
+  const [year, month, day] = iso.slice(0, 10).split("-").map(Number);
+  return `${day} ${MONTHS[month - 1]}${year !== new Date().getFullYear() ? ` ${year}` : ""}`;
+}
+
+function projectOrder(a, b) {
+  return (PROJECT_TYPE_ORDER[a.status?.type] ?? 9) - (PROJECT_TYPE_ORDER[b.status?.type] ?? 9)
+    || (a.status?.position ?? 0) - (b.status?.position ?? 0)
+    || (a.targetDate ?? "9999").localeCompare(b.targetDate ?? "9999")
+    || a.name.localeCompare(b.name);
 }
 
 function prsOf(issue) {
@@ -142,11 +177,24 @@ export default class LinearBoard extends View {
     this.teamSeen = shared(CHANGED_KEY);
     this.search = InputState.new({ placeholder: "Search issues" });
     this.search.on("change", (_e, cx) => cx.notify());
+    this.mode = localStorage.getItem("linearboard.mode") === "projects" ? "projects" : "issues";
+    this.projectScope = localStorage.getItem("linearboard.projectScope") ?? "mine";
+    this.projectGroup = localStorage.getItem("linearboard.projectGroup") === "initiative" ? "initiative" : "status";
+    this.projects = null;
+    this.projectDetails = new Map();
+    this.initiativeDetails = new Map();
+    this.pick = null;
+    this.groupOpen = new Map(JSON.parse(localStorage.getItem("linearboard.groups") ?? "[]"));
+    this.backlogOpen = new Set();
+    this.projectSearch = InputState.new({ placeholder: "Search projects and initiatives" });
+    this.projectSearch.on("change", (_e, cx) => cx.notify());
     this.comment = TextareaState.new({ placeholder: "Write a comment", rows: 2 });
     this.comment.set_auto_grow(2, 8);
     if (checking()) return;
     cx.timer.after(STARTUP_MS, (cx) => { if (this.scanner()) this.scan(cx); });
     cx.timer.every(REFRESH_MS, (cx) => { if (this.scanner()) this.scan(cx); });
+    cx.timer.after(STARTUP_MS, (cx) => { if (this.mode === "projects") this.loadProjects(cx); });
+    cx.timer.every(PROJECT_REFRESH_MS, (cx) => { if (this.mode === "projects") this.loadProjects(cx); });
     cx.timer.after(STARTUP_MS, (cx) => { if (this.scope !== "mine") this.loadTeam(cx); });
     cx.timer.every(REFRESH_MS, (cx) => { if (this.scope !== "mine") this.loadTeam(cx); });
     cx.timer.every(POLL_MS, (cx) => {
@@ -243,6 +291,392 @@ export default class LinearBoard extends View {
       }
       cx.notify();
     });
+  }
+
+  setMode(mode, cx) {
+    this.mode = mode;
+    localStorage.setItem("linearboard.mode", mode);
+    if (mode === "projects" && (!this.projects || Date.now() - (this.projects.updated ?? 0) > PROJECT_REFRESH_MS)) this.loadProjects(cx);
+    cx.notify();
+  }
+
+  setProjectScope(scope, cx) {
+    this.projectScope = scope;
+    localStorage.setItem("linearboard.projectScope", scope);
+    cx.notify();
+  }
+
+  loadProjects(cx) {
+    if (this.projects?.loading) return;
+    this.projects = { ...(this.projects ?? {}), loading: true };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const [p, i] = await Promise.all([linear(PROJECTS_QUERY), linear(INITIATIVES_QUERY)]);
+        this.projects = { list: p.projects.nodes, more: p.projects.pageInfo.hasNextPage, initiatives: i.initiatives.nodes, updated: Date.now(), loading: false, error: null };
+        const keep = this.pick;
+        this.projectDetails = new Map(keep?.kind === "project" && this.projectDetails.has(keep.id) ? [[keep.id, this.projectDetails.get(keep.id)]] : []);
+        this.initiativeDetails = new Map(keep?.kind === "initiative" && this.initiativeDetails.has(keep.id) ? [[keep.id, this.initiativeDetails.get(keep.id)]] : []);
+        if (keep) this.loadPicked(cx, true);
+      } catch (e) {
+        this.projects = { ...this.projects, loading: false, error: String(e?.message ?? e) };
+      }
+      cx.notify();
+    });
+  }
+
+  choose(kind, id, cx) {
+    this.pick = this.pick?.kind === kind && this.pick.id === id ? null : { kind, id };
+    if (this.pick) this.loadPicked(cx, false);
+    cx.notify();
+  }
+
+  loadPicked(cx, again) {
+    const { kind, id } = this.pick;
+    const store = kind === "project" ? this.projectDetails : this.initiativeDetails;
+    if (!again && store.get(id)?.loaded) return;
+    if (!store.has(id)) store.set(id, { loading: true });
+    cx.spawn(async (cx) => {
+      try {
+        const data = await linear(kind === "project" ? PROJECT_DETAIL_QUERY : INITIATIVE_DETAIL_QUERY, { id });
+        store.set(id, { ...(data[kind] ?? {}), loaded: true, loading: false, error: null });
+      } catch (e) {
+        store.set(id, { ...(store.get(id) ?? {}), loading: false, error: String(e?.message ?? e) });
+      }
+      cx.notify();
+    });
+  }
+
+  inProjectScope(project, base) {
+    const scope = this.projectScope;
+    if (scope === "all") return true;
+    const teams = project.teams?.nodes ?? [];
+    if (scope !== "mine") return teams.some((team) => team.id === scope);
+    return Boolean(project.lead?.isMe) || (project.members?.nodes ?? []).some((m) => m.isMe)
+      || teams.some((team) => base.teams[team.id]?.member);
+  }
+
+  projectGroups(base, words) {
+    const list = this.projects?.list ?? [];
+    const initiatives = new Map((this.projects?.initiatives ?? []).map((i) => [i.id, { ...i, projects: [] }]));
+    const none = { id: NO_INITIATIVE, name: "No initiative", projects: [] };
+    for (const project of list) {
+      if (!this.inProjectScope(project, base)) continue;
+      if (!words.every((w) => this.projectText(project).includes(w))) continue;
+      const ids = (project.initiatives?.nodes ?? []).map((i) => i.id).filter((id) => initiatives.has(id));
+      if (!ids.length) none.projects.push(project);
+      for (const id of ids) initiatives.get(id).projects.push(project);
+    }
+    const named = (g) => words.length > 0 && words.every((w) => g.name.toLowerCase().includes(w));
+    for (const g of initiatives.values()) if (named(g)) {
+      const seen = new Set(g.projects.map((p) => p.id));
+      g.projects.push(...list.filter((p) => !seen.has(p.id) && this.inProjectScope(p, base) && (p.initiatives?.nodes ?? []).some((i) => i.id === g.id)));
+    }
+    const showEmpty = this.projectScope === "all";
+    const groups = [...initiatives.values()]
+      .filter((g) => g.projects.length || (showEmpty && g.status !== "Completed" && (!words.length || named(g))))
+      .sort((a, b) => (INITIATIVE_ORDER[a.status] ?? 9) - (INITIATIVE_ORDER[b.status] ?? 9) || (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+    if (none.projects.length) groups.push(none);
+    for (const g of groups) g.projects.sort(projectOrder);
+    return groups;
+  }
+
+  setProjectGroup(group, cx) {
+    this.projectGroup = group;
+    localStorage.setItem("linearboard.projectGroup", group);
+    cx.notify();
+  }
+
+  projectText(project) {
+    return [project.name, project.lead?.name, project.status?.name,
+      ...(project.teams?.nodes ?? []).map((team) => team.key), ...(project.initiatives?.nodes ?? []).map((i) => i.name)]
+      .filter(Boolean).join(" ").toLowerCase();
+  }
+
+  statusGroups(base, words) {
+    const groups = new Map();
+    for (const project of (this.projects?.list ?? []).slice().sort(projectOrder)) {
+      if (!this.inProjectScope(project, base)) continue;
+      if (!words.every((w) => this.projectText(project).includes(w))) continue;
+      const name = project.status?.name ?? "No status";
+      if (!groups.has(name)) groups.set(name, { id: `status:${name}`, name, color: project.status?.color, type: project.status?.type, projects: [] });
+      groups.get(name).projects.push(project);
+    }
+    return [...groups.values()];
+  }
+
+  statusGroup(group, searching, t) {
+    const open = searching || (this.groupOpen.has(group.id) ? this.groupOpen.get(group.id) : group.type !== "backlog");
+    return v_flex().flex_none().gap(4)
+      .child(h_flex().id(`lg-${group.id}`).flex_none().h(36).px(8).gap(9).items_center().rounded(7).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          this.groupOpen.set(group.id, !open);
+          localStorage.setItem("linearboard.groups", JSON.stringify([...this.groupOpen]));
+          cx.notify();
+        })
+        .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).text_color(t.dim))
+        .child(div().flex_none().size(10).rounded_full().bg(group.color ?? t.dim))
+        .child(div().flex_none().text_size(13.5).font_weight(700).text_color(t.foreground).child(group.name))
+        .child(div().flex_none().text_size(11.5).text_color(t.dim).child(plural(group.projects.length, "project"))))
+      .when(open, (el) => el.child(v_flex().flex_none().pl(28).gap(4)
+        .children(group.projects.map((p) => this.projectRow(p, group, t, true)))));
+  }
+
+  groupIsOpen(group, searching) {
+    if (searching) return true;
+    if (this.groupOpen.has(group.id)) return this.groupOpen.get(group.id);
+    return group.id === NO_INITIATIVE || group.status === "Active";
+  }
+
+  toggleGroup(group, cx) {
+    this.groupOpen.set(group.id, !this.groupIsOpen(group, false));
+    localStorage.setItem("linearboard.groups", JSON.stringify([...this.groupOpen]));
+    cx.notify();
+  }
+
+  progressBar(fraction, width, color, t) {
+    const f = Math.max(0, Math.min(1, fraction ?? 0));
+    return div().flex_none().w(width).h(5).rounded(3).bg(t.raised).child(div().h_full().rounded(3).bg(color).w(Math.round(width * f)));
+  }
+
+  healthTag(health) {
+    const h = HEALTH[health];
+    return h ? div().flex_none().px(6).h(18).flex().items_center().rounded(4).text_size(10.5).font_weight(700).bg(`${h.color}26`).text_color(h.color).child(h.label) : null;
+  }
+
+  projectRow(project, group, t, tags = false) {
+    const on = this.pick?.kind === "project" && this.pick.id === project.id;
+    const done = Math.round((project.progress ?? 0) * 100);
+    const health = this.healthTag(project.health);
+    const lead = project.lead ? (project.lead.isMe ? "You" : project.lead.name.split(" ")[0]) : "No lead";
+    return h_flex().id(`lp-${group.id}-${project.id}`).flex_none().h(34).px(10).gap(10).items_center().rounded(7).cursor_pointer()
+      .bg(on ? t.selected : t.chrome).border_1().border_color(on ? t.accent : t.border).hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => this.choose("project", project.id, cx))
+      .child(div().flex_none().size(9).rounded(3).bg(project.color ?? t.dim))
+      .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_weight(600).text_color(t.foreground).child(project.name))
+      .when(tags, (el) => el.children((project.initiatives?.nodes ?? []).map((i) => div().id(`lp-tag-${group.id}-${project.id}-${i.id}`)
+        .flex_none().max_w(170).truncate().px(6).h(18).flex().items_center().rounded(4).text_size(10.5)
+        .bg(t.raised).text_color(t.muted).border_1().border_color(t.border).hover((s) => s.text_color(t.foreground))
+        .tooltip(`Initiative: ${i.name}`)
+        .on_click((_e, cx) => { cx.stop_propagation(); this.choose("initiative", i.id, cx); })
+        .child(i.name))))
+      .when(Boolean(health), (el) => el.child(health))
+      .child(div().flex_none().w(84).truncate().text_size(11.5).text_color(project.status?.color ?? t.muted).child(project.status?.name ?? ""))
+      .child(h_flex().flex_none().w(130).gap(6).items_center()
+        .child(this.progressBar(project.progress, 84, project.status?.type === "started" && project.status?.name !== "Paused" ? GREEN : t.dim, t))
+        .child(div().text_size(11).text_color(t.muted).child(`${done}%`)))
+      .child(div().flex_none().w(76).truncate().text_size(11.5).text_color(project.lead?.isMe ? t.accent : project.lead ? t.muted : t.dim).child(lead))
+      .child(div().flex_none().w(104).truncate().text_size(11.5).text_color(t.dim).child(project.targetDate ? `Due ${shortDate(project.targetDate)}` : ""))
+      .child(div().flex_none().w(96).truncate().text_size(10.5).text_color(t.dim).child((project.teams?.nodes ?? []).map((team) => team.key).join(" ")));
+  }
+
+  initiativeGroup(group, searching, t) {
+    const open = this.groupIsOpen(group, searching);
+    const isNone = group.id === NO_INITIATIVE;
+    const started = group.projects.filter((p) => p.status?.type === "started" && p.status?.name !== "Paused").length;
+    const backlog = group.projects.filter((p) => p.status?.type === "backlog");
+    const front = group.projects.filter((p) => p.status?.type !== "backlog");
+    const showBacklog = searching || this.backlogOpen.has(group.id) || !front.length;
+    const on = this.pick?.kind === "initiative" && this.pick.id === group.id;
+    const health = this.healthTag(group.health);
+    const owner = group.owner ? (group.owner.isMe ? "You" : group.owner.name) : null;
+    const count = group.projects.length ? `${plural(group.projects.length, "project")}${started ? `, ${started} in progress` : ""}` : "No open projects";
+    return v_flex().flex_none().gap(4)
+      .child(h_flex().id(`lg-${group.id}`).flex_none().h(36).px(8).gap(9).items_center().rounded(7).cursor_pointer()
+        .bg(on ? t.selected : "#00000000").hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.toggleGroup(group, cx))
+        .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).text_color(t.dim))
+        .child(div().flex_none().size(10).rounded_full().bg(isNone ? t.dim : group.color ?? t.accent))
+        .child(div().flex_none().max_w(520).truncate().text_size(13.5).font_weight(700).text_color(isNone ? t.muted : t.foreground).child(group.name))
+        .when(!isNone, (el) => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(4).text_size(10.5).font_weight(700)
+          .bg(group.status === "Active" ? `${GREEN}26` : t.raised).text_color(group.status === "Active" ? GREEN : t.muted).child(group.status ?? "")))
+        .when(Boolean(health), (el) => el.child(health))
+        .child(div().flex_none().text_size(11.5).text_color(t.dim).child(count))
+        .when(Boolean(owner), (el) => el.child(div().flex_none().text_size(11.5).text_color(group.owner?.isMe ? t.accent : t.muted).child(owner)))
+        .when(Boolean(group.targetDate), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(`Target ${shortDate(group.targetDate)}`)))
+        .child(div().flex_1())
+        .when(!isNone, (el) => el.child(div().id(`lg-details-${group.id}`).flex_none().h(24).px(9).flex().items_center().rounded(5).text_size(11.5).font_weight(600)
+          .bg(t.raised).text_color(t.foreground).border_1().border_color(t.border).hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.choose("initiative", group.id, cx); })
+          .child("Details"))))
+      .when(open, (el) => el.child(v_flex().flex_none().pl(28).gap(4)
+        .children(front.map((p) => this.projectRow(p, group, t)))
+        .when(showBacklog, (list) => list.children(backlog.map((p) => this.projectRow(p, group, t))))
+        .when(!showBacklog && backlog.length > 0, (list) => list.child(div().id(`lg-backlog-${group.id}`).flex_none().h(26).px(10).flex().items_center()
+          .rounded(6).cursor_pointer().text_size(11.5).text_color(t.accent).hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => { this.backlogOpen.add(group.id); cx.notify(); })
+          .child(`Show ${plural(backlog.length, "backlog project")}`)))));
+  }
+
+  projectScopeBar(base, t) {
+    const teams = Object.entries(base.teams).filter(([, team]) => team.member)
+      .sort(([, a], [, b]) => b.mine - a.mine || a.key.localeCompare(b.key));
+    const pill = (key, label, tip) => {
+      const on = this.projectScope === key;
+      return h_flex().id(`lp-scope-${key}`).h(26).px(11).items_center().rounded(6).cursor_pointer().text_size(12).font_weight(on ? 700 : 500)
+        .bg(on ? t.accent : "#00000000").text_color(on ? t.accent_foreground : t.muted)
+        .when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .tooltip(tip)
+        .on_click((_e, cx) => this.setProjectScope(key, cx))
+        .child(label);
+    };
+    const keys = teams.map(([, team]) => team.key);
+    const by = (key, label, tip) => {
+      const on = this.projectGroup === key;
+      return h_flex().id(`lp-group-${key}`).h(24).px(10).items_center().rounded(5).cursor_pointer().text_size(12).font_weight(on ? 700 : 500)
+        .bg(on ? t.raised : "#00000000").text_color(on ? t.foreground : t.muted)
+        .when(!on, (el) => el.hover((s) => s.text_color(t.foreground)))
+        .tooltip(tip)
+        .on_click((_e, cx) => this.setProjectGroup(key, cx))
+        .child(label);
+    };
+    return h_flex().flex_none().px(20).pb(10).gap(10).items_center()
+      .child(h_flex().p(3).gap(3).items_center().rounded(8).bg(t.chrome).border_1().border_color(t.border)
+        .child(pill("mine", "My teams", `Projects of ${keys.join(", ") || "your teams"}, and any you lead or belong to`))
+        .children(teams.map(([id, team]) => pill(id, team.key, `Every ${team.name} project`)))
+        .child(pill("all", "All", "Every open project and initiative")))
+      .child(div().flex_1())
+      .child(h_flex().flex_none().gap(6).items_center()
+        .child(div().text_size(11.5).text_color(t.dim).child("Group by"))
+        .child(h_flex().p(2).gap(2).items_center().rounded(7).bg(t.chrome).border_1().border_color(t.border)
+          .child(by("status", "Status", "Projects by their status, with their initiatives as tags"))
+          .child(by("initiative", "Initiative", "Projects under each initiative"))))
+      .child(h_flex().id("lp-search").flex_none().w(280).h(30).px(9).gap(6).items_center().rounded(7)
+        .bg(t.background).border_1().border_color(t.input).cursor_text()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(svg(SEARCH_ICON).size(11).text_color(t.dim))
+        .child(div().flex_1().min_w(0).h_full().flex().items_center().child(Input.new(this.projectSearch).h_full().w_full().text_size(12).text_color(t.foreground))));
+  }
+
+  updateBlock(update, key, t) {
+    if (!update) return div().flex_none().text_size(12).text_color(t.dim).child("No update posted yet.");
+    const health = this.healthTag(update.health);
+    return v_flex().flex_none().p(8).gap(5).rounded(6).bg(t.background)
+      .child(h_flex().gap(7).items_center().text_size(11)
+        .when(Boolean(health), (el) => el.child(health))
+        .child(div().font_weight(700).text_color(t.foreground).child(update.user?.name ?? "Someone"))
+        .child(div().text_color(t.dim).child(ago(update.createdAt))))
+      .child(div().w_full().text_size(12).text_color(t.foreground).child(TextView.markdown(`lp-update-${key}`, update.body ?? "").selectable(true)));
+  }
+
+  pickPanel(t) {
+    const { kind, id } = this.pick;
+    const isProject = kind === "project";
+    const detail = (isProject ? this.projectDetails : this.initiativeDetails).get(id) ?? { loading: true };
+    const listed = isProject ? this.projects?.list?.find((p) => p.id === id) : this.projects?.initiatives?.find((i) => i.id === id);
+    const item = { ...(listed ?? {}), ...(detail.loaded ? detail : {}) };
+    const health = this.healthTag(item.health);
+    const button = (bid, text, onClick) => div().id(bid).flex_none().h(26).px(10).flex().items_center().rounded(6).text_size(11.5).font_weight(600)
+      .cursor_pointer().bg(t.raised).text_color(t.foreground).border_1().border_color(t.border).hover((s) => s.opacity(0.85))
+      .on_click((_e, cx) => onClick(cx)).child(text);
+    const person = (p, none) => (p ? (p.isMe ? "You" : p.name) : none);
+    const statusName = isProject ? item.status?.name : item.status;
+    const statusColor = isProject ? item.status?.color : item.status === "Active" ? GREEN : t.dim;
+    const milestones = (detail.projectMilestones?.nodes ?? []).slice().sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+    const issues = detail.issues?.nodes ?? [];
+    const open = issues.filter((i) => i.state.type !== "completed")
+      .sort((a, b) => (TYPE_ORDER[b.state.type] ?? 0) - (TYPE_ORDER[a.state.type] ?? 0) || ((a.priority || 9) - (b.priority || 9)));
+    const doneCount = issues.length - open.length;
+    const mine = open.filter((i) => i.assignee?.isMe).length;
+    const projects = (detail.projects?.nodes ?? []).slice().sort(projectOrder);
+    const description = detail.content || detail.description || "";
+    const meta = isProject
+      ? [person(item.lead, "No lead"), (item.teams?.nodes ?? []).map((team) => team.key).join(" "),
+        item.startDate || item.targetDate ? `${item.startDate ? shortDate(item.startDate) : "?"} to ${item.targetDate ? shortDate(item.targetDate) : "?"}` : "",
+        `${Math.round((item.progress ?? 0) * 100)}% done`]
+      : [person(item.owner, "No owner"), item.targetDate ? `Target ${shortDate(item.targetDate)}` : ""];
+    let body = v_flex().id("lp-panel-body").flex_1().min_h(0).px(14).pt(10).pb(14).overflow_y_scrollbar()
+      .child(div().flex_none().text_size(15).font_weight(700).text_color(t.foreground).child(item.name ?? ""))
+      .child(h_flex().flex_none().mt(6).gap(10).flex_wrap().items_center().text_size(11.5).text_color(t.muted)
+        .children(meta.filter(Boolean).map((m) => div().child(m))))
+      .when(isProject && (item.initiatives?.nodes ?? []).length > 0, (el) => el.child(h_flex().flex_none().mt(6).gap(5).flex_wrap()
+        .children(item.initiatives.nodes.map((i) => div().id(`lp-ini-${i.id}`).px(7).h(22).flex().items_center().rounded(5).cursor_pointer()
+          .text_size(11).bg(t.raised).text_color(t.foreground).border_1().border_color(t.border).hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.choose("initiative", i.id, cx))
+          .child(i.name)))))
+      .child(h_flex().flex_none().mt(10).gap(6)
+        .when(Boolean(item.url), (el) => el.child(button("lp-open", "Open in Linear", () => exec("open", [item.url])))))
+      .child(this.section("LATEST UPDATE", t));
+    if (detail.loading && !detail.loaded) body = body.child(div().flex_none().text_size(12).text_color(t.dim).child("Loading..."));
+    else if (detail.error && !detail.loaded) body = body.child(div().flex_none().text_size(12).text_color(t.blocked).child(detail.error));
+    else {
+      body = body.child(this.updateBlock(detail.lastUpdate, id, t));
+      if (isProject && milestones.length) body = body.child(this.section(`MILESTONES (${milestones.length})`, t))
+        .children(milestones.map((m) => h_flex().flex_none().h(24).gap(8).items_center().text_size(12)
+          .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(m.name))
+          .child(this.progressBar((m.progress ?? 0) / 100, 70, GREEN, t))
+          .child(div().flex_none().w(34).text_size(11).text_color(t.muted).child(`${Math.round(m.progress ?? 0)}%`))
+          .child(div().flex_none().w(84).text_size(11).text_color(t.dim).child(m.targetDate ? shortDate(m.targetDate) : ""))));
+      if (!isProject) body = body.child(this.section(projects.length ? `PROJECTS (${projects.length})` : "PROJECTS", t))
+        .when(!projects.length, (el) => el.child(div().flex_none().text_size(12).text_color(t.dim).child("No projects yet.")))
+        .children(projects.map((p) => h_flex().id(`lp-ip-${p.id}`).flex_none().h(28).px(6).gap(8).items_center().rounded(5).cursor_pointer()
+          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.choose("project", p.id, cx))
+          .child(div().flex_none().size(8).rounded(2).bg(p.color ?? t.dim))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(p.name))
+          .child(div().flex_none().text_size(11).text_color(p.status?.color ?? t.muted).child(p.status?.name ?? ""))
+          .child(this.progressBar(p.progress, 50, p.status?.type === "started" ? GREEN : t.dim, t))
+          .child(div().flex_none().w(32).text_size(11).text_color(t.muted).child(`${Math.round((p.progress ?? 0) * 100)}%`))));
+      body = body.child(this.section("DESCRIPTION", t))
+        .child(description
+          ? div().flex_none().w_full().text_size(12.5).text_color(t.foreground).child(TextView.markdown(`lp-desc-${id}`, description).selectable(true))
+          : div().flex_none().text_size(12).text_color(t.dim).child("No description."));
+      if (isProject) body = body.child(this.section(`ISSUES (${open.length} open${doneCount ? `, ${doneCount} done` : ""}${mine ? `, ${mine} yours` : ""})`, t))
+        .when(!open.length, (el) => el.child(div().flex_none().text_size(12).text_color(t.dim).child("No open issues.")))
+        .children(open.map((i) => h_flex().id(`lp-issue-${i.id}`).flex_none().h(24).px(6).gap(7).items_center().rounded(5).cursor_pointer()
+          .hover((s) => s.bg(t.hover)).tooltip("Open in Linear").on_click(() => exec("open", [i.url]))
+          .child(div().flex_none().size(8).rounded_full().bg(i.state.color ?? t.dim))
+          .child(div().flex_none().text_size(10.5).text_color(t.dim).child(i.identifier))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(i.title))
+          .child(div().flex_none().text_size(10.5).text_color(i.assignee?.isMe ? t.accent : t.dim).child(i.assignee ? (i.assignee.isMe ? "You" : i.assignee.name.split(" ")[0]) : "Unassigned"))))
+        .when(Boolean(detail.issues?.pageInfo?.hasNextPage), (el) => el.child(div().flex_none().mt(4).text_size(11).text_color(t.dim).child("Showing the first 250 issues. Open in Linear for the rest.")));
+    }
+    return v_flex().id("lp-panel").flex_none().w(PANEL_W).h_full().min_h(0).rounded(10).bg(t.chrome).border_1().border_color(t.border)
+      .child(h_flex().flex_none().h(40).px(12).gap(8).items_center().border_b_1().border_color(t.border)
+        .child(div().text_size(12).font_weight(800).text_color(t.dim).child(isProject ? "PROJECT" : "INITIATIVE"))
+        .when(Boolean(statusName), (el) => el.child(h_flex().gap(5).items_center().text_size(11.5).text_color(t.foreground)
+          .child(div().size(8).rounded_full().bg(statusColor ?? t.dim)).child(statusName ?? "")))
+        .when(Boolean(health), (el) => el.child(health))
+        .child(div().flex_1())
+        .child(div().id("lp-close").p(4).rounded(4).cursor_pointer().text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Close").on_click((_e, cx) => { this.pick = null; cx.notify(); })
+          .child(svg("mods/workspace-chrome/x.svg").size(12))))
+      .child(body);
+  }
+
+  projectsView(root, base, t) {
+    root = root.child(this.projectScopeBar(base, t));
+    const state = this.projects;
+    if (!state?.list) {
+      if (state?.error) return root.child(v_flex().px(20).py(14).gap(4).text_size(12.5)
+        .child(div().text_color(t.blocked).child("Couldn't load your Linear projects."))
+        .child(div().text_color(t.muted).child(state.error)));
+      return root.child(div().px(20).py(14).text_size(12.5).text_color(t.dim).child("Loading projects and initiatives..."));
+    }
+    const words = (this.projectSearch.value() ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const byStatus = this.projectGroup === "status";
+    const groups = byStatus ? this.statusGroups(base, words) : this.projectGroups(base, words);
+    return root.child(h_flex().flex_1().min_h(0).px(20).pb(16).gap(12).items_start()
+      .child(v_flex().id("lp-list").flex_1().min_w(0).h_full().gap(6).overflow_y_scrollbar()
+        .when(Boolean(state.more), (el) => el.child(div().flex_none().text_size(11.5).text_color(AMBER).child("Showing the first 150 open projects.")))
+        .when(!groups.length, (el) => el.child(div().py(10).text_size(12.5).text_color(t.dim)
+          .child(words.length ? "No project or initiative matches your search." : "No open projects here.")))
+        .children(groups.map((g) => (byStatus ? this.statusGroup(g, words.length > 0, t) : this.initiativeGroup(g, words.length > 0, t)))))
+      .when(Boolean(this.pick), (el) => el.child(this.pickPanel(t))));
+  }
+
+  modeSwitch(t) {
+    const pill = (key, label) => {
+      const on = this.mode === key;
+      return h_flex().id(`lb-mode-${key}`).h(24).px(10).items_center().rounded(5).cursor_pointer().text_size(12).font_weight(on ? 700 : 500)
+        .bg(on ? t.raised : "#00000000").text_color(on ? t.foreground : t.muted)
+        .when(!on, (el) => el.hover((s) => s.text_color(t.foreground)))
+        .on_click((_e, cx) => this.setMode(key, cx))
+        .child(label);
+    };
+    return h_flex().flex_none().p(2).gap(2).items_center().rounded(7).bg(t.chrome).border_1().border_color(t.border)
+      .child(pill("issues", "Issues"))
+      .child(pill("projects", "Projects and initiatives"));
   }
 
   viewData(base) {
@@ -790,12 +1224,15 @@ export default class LinearBoard extends View {
     const t = theme();
     const base = shared(DATA_KEY) ?? null;
     if (base && this.scope !== "mine" && !base.teams[this.scope]) this.scope = "mine";
+    if (base && !["mine", "all"].includes(this.projectScope) && !base.teams[this.projectScope]) this.projectScope = "mine";
     const data = this.viewData(base);
     if (data) for (const [id, name] of this.pending) {
       const issue = data.issues.find((i) => i.id === id);
       if (!issue || issue.state.name === name) this.pending.delete(id);
     }
-    const status = data?.scanning ? "Refreshing..." : data?.updated ? `${data.error ? "Refresh failed, last" : "Updated"} ${clock(new Date(data.updated))}` : "";
+    const projectsMode = this.mode === "projects";
+    const source = projectsMode ? (this.projects ?? {}) : data;
+    const status = source?.scanning || source?.loading ? "Refreshing..." : source?.updated ? `${source.error ? "Refresh failed, last" : "Updated"} ${clock(new Date(source.updated))}` : "";
     const words = (this.search.value() ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
     const selected = data?.issues.find((i) => i.id === this.selected) ?? null;
     const workOf = data ? this.work(data) : null;
@@ -812,11 +1249,13 @@ export default class LinearBoard extends View {
       .child(h_flex().h(48).flex_none().px(20).gap(10).items_center().text_size(12).text_color(t.dim)
         .child(svg(LINEAR_ICON).size(14).text_color(t.accent))
         .child(div().text_size(15).font_weight(700).text_color(t.foreground).child("Linear"))
-        .when(Boolean(data?.issues?.length), (el) => el.child(this.summary(data, t)))
+        .child(this.modeSwitch(t))
+        .when(!projectsMode && Boolean(data?.issues?.length), (el) => el.child(this.summary(data, t)))
         .child(div().flex_1())
         .child(div().child(status))
         .child(div().id("lb-refresh").px(8).py(3).rounded(5).cursor_pointer().bg(t.raised).text_color(t.foreground)
-          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.refresh(cx)).child("Refresh")));
+          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => (projectsMode ? this.loadProjects(cx) : this.refresh(cx))).child("Refresh")));
+    if (projectsMode && base) return this.projectsView(root, base, t);
     if (!data) return root.child(div().px(20).py(14).text_size(12.5).text_color(t.dim).child("Loading your Linear issues..."));
     root = root.child(this.scopeBar(base, t));
     if (data.teamLoading && !data.error) return root.child(div().px(20).py(14).text_size(12.5).text_color(t.dim).child(`Loading every ${base.teams[this.scope]?.name ?? ""} issue...`));

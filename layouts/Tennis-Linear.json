@@ -269,7 +269,22 @@
               "autoRelease": {
                 "variable": "AUTO_RELEASE_ENABLED",
                 "pipeline": "Platform"
-              }
+              },
+              "cut": {
+                "pipeline": "Platform",
+                "workflow": "github-actions.contd-deployment-staging.yml",
+                "smoke": "smoke/staging",
+                "pair": "api-v2/staging",
+                "pairPipeline": "API v2",
+                "breaker": "breaker/staging"
+              },
+              "flags": [
+                {
+                  "variable": "RELEASES_TEAMS_ANNOUNCEMENTS_ENABLED",
+                  "pipeline": "Platform",
+                  "label": "Teams announcements"
+                }
+              ]
             }
           }
         }
@@ -341,7 +356,15 @@
       "content": {
         "mod": "releases",
         "props": {
-          "role": "watch"
+          "role": "watch",
+          "cut": {
+            "pipeline": "Platform",
+            "workflow": "github-actions.contd-deployment-staging.yml",
+            "smoke": "smoke/staging",
+            "pair": "api-v2/staging",
+            "pairPipeline": "API v2",
+            "breaker": "breaker/staging"
+          }
         }
       }
     },

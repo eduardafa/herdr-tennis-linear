@@ -27,6 +27,8 @@ const PIPELINES_QUERY = `query { releasePipelines(first: 20) { nodes {
   id name slugId url isProduction
   releases(first: ${HISTORY + 2}, orderBy: createdAt) { nodes { id name version commitSha completedAt canceledAt issueCount url stage { name type } } }
 } } }`;
+const CUT_RUNS = 12;
+const SMOKE_WORDS = { pending: ["testing on staging", AMBER], failure: ["smoke failed", RED], error: ["smoke failed", RED], missing: ["waiting for its staging build", null], success: ["green, waiting for its tested pair", null] };
 const RELEASE_ISSUES = `query($id: String!) { release(id: $id) { issues(first: 150) { nodes {
   identifier title url state { name color type } assignee { name isMe } team { key }
   attachments(first: 10) { nodes { sourceType metadata } }
@@ -135,6 +137,40 @@ async function mergedSince(slug, from, staged, to = "HEAD") {
   }).reverse();
 }
 
+async function ghJson(path, jq) {
+  const r = await exec("gh", ["api", path, "--jq", jq], { timeout: 30000 });
+  if (r.code !== 0) throw new Error(r.stderr.trim() || `gh api ${path} failed`);
+  return JSON.parse(r.stdout || "null");
+}
+
+async function findCut(slug, config) {
+  const runs = await ghJson(`repos/${slug}/actions/workflows/${config.workflow}/runs?branch=main&event=push&status=success&per_page=${CUT_RUNS}`,
+    "[.workflow_runs[] | {sha: .head_sha, url: .html_url, at: .created_at}]");
+  const passedOver = [];
+  let breaker = null;
+  for (const run of runs) {
+    const statuses = await ghJson(`repos/${slug}/commits/${run.sha}/status`, "[.statuses[] | {context, state, description, url: .target_url, at: .updated_at}]");
+    const find = (context) => statuses.find((x) => x.context === context);
+    if (!breaker && config.breaker && ["success", "failure"].includes(find(config.breaker)?.state)) breaker = find(config.breaker).state;
+    const smoke = find(config.smoke);
+    const pair = config.pair ? find(config.pair) : null;
+    const paired = pair?.state === "success" && /^[0-9a-f]{40}$/.test(pair.description ?? "") ? pair.description : null;
+    if (smoke?.state !== "success") { passedOver.push({ sha: run.sha, reason: `smoke ${smoke?.state ?? "missing"}` }); continue; }
+    if (config.pair && !paired) { passedOver.push({ sha: run.sha, reason: "no tested pair" }); continue; }
+    return { sha: run.sha, runUrl: run.url, builtAt: run.at, smokeAt: smoke.at, smokeUrl: smoke.url, paired, passedOver, breaker };
+  }
+  return { sha: null, passedOver, breaker };
+}
+
+async function smokeStates(slug, shas, context) {
+  const states = {};
+  for (const sha of shas.slice(0, CUT_RUNS)) {
+    const smoke = await ghJson(`repos/${slug}/commits/${sha}/status`, `[.statuses[] | select(.context == "${context}") | {state, url: .target_url}][0]`).catch(() => null);
+    states[sha] = smoke ?? { state: "missing" };
+  }
+  return states;
+}
+
 export default class Releases extends View {
   init(_props, cx) {
     this.scanning = false;
@@ -142,6 +178,8 @@ export default class Releases extends View {
     this.expanded = new Map(Object.entries(JSON.parse(localStorage.getItem("releases.expanded") ?? "{}")));
     this.details = new Map();
     this.seenRefresh = shared(REFRESH_KEY) ?? 0;
+    this.auto = null;
+    this.flags = [];
     if (checking()) return;
     if (watching()) {
       this.scan(cx);
@@ -149,7 +187,6 @@ export default class Releases extends View {
       cx.timer.every(POLL_MS, (cx) => this.listen(cx));
       return;
     }
-    this.auto = null;
     cx.timer.after(STARTUP_MS, (cx) => { if (this.scanner()) this.scan(cx); this.readSwitch(cx); });
     cx.timer.every(REFRESH_MS, (cx) => { if (this.scanner()) this.scan(cx); this.readSwitch(cx); });
     cx.timer.every(60000, (cx) => cx.notify());
@@ -175,19 +212,24 @@ export default class Releases extends View {
 
   readSwitch(cx) {
     const config = props()?.autoRelease;
-    if (!config?.variable) return;
+    const flags = props()?.flags ?? [];
+    if (config?.variable) this.readVariable(config, cx, (value) => { this.auto = value; });
+    flags.forEach((flag, i) => { if (flag?.variable) this.readVariable(flag, cx, (value) => { this.flags[i] = { ...value, label: flag.label ?? flag.variable }; }); });
+  }
+
+  readVariable(config, cx, store) {
     const pipeline = shared(DATA_KEY)?.pipelines?.find((p) => p.name === config.pipeline) ?? shared(DATA_KEY)?.pipelines?.find((p) => p.repo);
     const repo = config.repo ?? pipeline?.repo;
     if (!repo) {
-      cx.timer.after(STARTUP_MS, (cx) => this.readSwitch(cx));
+      cx.timer.after(STARTUP_MS, (cx) => this.readVariable(config, cx, store));
       return;
     }
     cx.spawn(async (cx) => {
       const r = await exec("gh", ["api", `repos/${repo}/actions/variables/${config.variable}`, "--jq", "{value, updated_at}"], { timeout: 20000 })
         .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      this.auto = r.code === 0
+      store(r.code === 0
         ? { ...JSON.parse(r.stdout), variable: config.variable, repo }
-        : { error: /404|Not Found/.test(r.stderr ?? "") ? `${config.variable} isn't set in ${repo}` : (r.stderr ?? "").trim(), variable: config.variable, repo };
+        : { error: /404|Not Found/.test(r.stderr ?? "") ? `${config.variable} isn't set in ${repo}` : (r.stderr ?? "").trim(), variable: config.variable, repo });
       cx.notify();
     });
   }
@@ -198,13 +240,16 @@ export default class Releases extends View {
   }
 
   switchBadge(t) {
-    const a = this.auto;
+    return this.variableBadge("rel-switch", this.auto, "Automatic releases", t);
+  }
+
+  variableBadge(id, a, label, t) {
     if (!a) return div();
-    const on = this.autoOn();
+    const on = !a.error && String(a.value).trim().toLowerCase() === "true";
     const color = a.error ? t.dim : on ? GREEN : RED;
-    const text = a.error ? "Automatic releases unknown" : on ? "Automatic releases on" : "Automatic releases off";
+    const text = `${label} ${a.error ? "unknown" : on ? "on" : "off"}`;
     const changed = a.updated_at ? `, changed ${day(new Date(a.updated_at))}` : "";
-    return h_flex().id("rel-switch").flex_none().h(26).px(10).gap(6).items_center().rounded(13).text_size(12).font_weight(700)
+    return h_flex().id(id).flex_none().h(26).px(10).gap(6).items_center().rounded(13).text_size(12).font_weight(700)
       .bg(`${color}1f`).border_1().border_color(`${color}66`).text_color(t.foreground).cursor_pointer()
       .tooltip(a.error ?? `${a.variable} is ${a.value} in ${a.repo}${changed}. Click to open the repo's Actions variables.`)
       .on_click(() => exec("open", [`https://github.com/${a.repo}/settings/variables/actions`]))
@@ -222,30 +267,57 @@ export default class Releases extends View {
         const me = await exec("gh", ["api", "user", "--jq", ".login"], { timeout: 20000 }).then((r) => (r.code === 0 ? r.stdout.trim() : "")).catch(() => "");
         const data = await linear(PIPELINES_QUERY);
         const known = JSON.parse(localStorage.getItem(REPOS_KEY) ?? "{}");
+        const config = props()?.cut;
         const pipelines = [];
+        const entries = [];
         for (const p of data.releasePipelines.nodes) {
           const releases = p.releases.nodes.filter((r) => !r.canceledAt);
           const live = releases.filter((r) => r.stage?.type === "completed").sort((a, b) => b.completedAt.localeCompare(a.completedAt));
           const upcoming = releases.find((r) => r.stage?.type === "started") ?? null;
           const production = live[0] ?? null;
-          const entry = { id: p.id, name: p.name, url: p.url, production, upcoming, history: live.slice(1, HISTORY).map((r, i) => ({ ...r, prevSha: live[i + 2]?.commitSha ?? null })), next: nextRelease(live), repo: null, commits: [], issues: [], productionIssues: [], productionCommits: [], error: null };
+          const entry = { id: p.id, name: p.name, url: p.url, production, upcoming, live, history: live.slice(1, HISTORY).map((r, i) => ({ ...r, prevSha: live[i + 2]?.commitSha ?? null })), next: nextRelease(live), repo: null, commits: [], issues: [], productionIssues: [], productionCommits: [], cut: null, smoke: {}, error: null };
           try {
-            if (upcoming) entry.issues = (await linear(RELEASE_ISSUES, { id: upcoming.id })).release.issues.nodes;
             const sha = production?.commitSha ?? upcoming?.commitSha;
             if (sha) {
               entry.repo = known[p.id] ?? await repoWith(sha, Object.values(known));
               if (entry.repo) known[p.id] = entry.repo;
             }
-            if (entry.repo && production?.commitSha) entry.commits = await mergedSince(entry.repo, production.commitSha, upcoming?.commitSha);
+          } catch (e) {
+            entry.error = String(e?.message ?? e);
+          }
+          entries.push(entry);
+        }
+        const main = config ? entries.find((e) => e.name === config.pipeline && e.repo) : null;
+        const pairEntry = config?.pairPipeline ? entries.find((e) => e.name === config.pairPipeline) : null;
+        let breaker = null;
+        if (main) {
+          try {
+            const cut = await findCut(main.repo, config);
+            breaker = cut.breaker;
+            if (cut.sha) {
+              main.cut = { sha: cut.sha, runUrl: cut.runUrl, smokeAt: cut.smokeAt, smokeUrl: cut.smokeUrl, paired: cut.paired, passedOver: cut.passedOver };
+              if (pairEntry && cut.paired) pairEntry.cut = { sha: cut.paired, pairedWith: cut.sha, smokeAt: cut.smokeAt, smokeUrl: cut.smokeUrl };
+            } else main.cut = { sha: null, passedOver: cut.passedOver };
+          } catch (e) {
+            main.cutError = String(e?.message ?? e);
+          }
+        }
+        for (const entry of entries) {
+          const { production, upcoming, live } = entry;
+          try {
+            if (upcoming) entry.issues = (await linear(RELEASE_ISSUES, { id: upcoming.id })).release.issues.nodes;
+            if (entry.repo && production?.commitSha) entry.commits = await mergedSince(entry.repo, production.commitSha, entry.cut?.sha ?? upcoming?.commitSha);
+            if (entry === main && config.smoke) entry.smoke = await smokeStates(entry.repo, entry.commits.filter((c) => !c.staged).map((c) => c.sha), config.smoke);
             if (production) entry.productionIssues = (await linear(RELEASE_ISSUES, { id: production.id })).release.issues.nodes;
             if (entry.repo && production?.commitSha && live[1]?.commitSha) entry.productionCommits = await mergedSince(entry.repo, live[1].commitSha, null, production.commitSha);
           } catch (e) {
             entry.error = String(e?.message ?? e);
           }
+          delete entry.live;
           pipelines.push(entry);
         }
         localStorage.setItem(REPOS_KEY, JSON.stringify(known));
-        setShared(DATA_KEY, { pipelines, me, updated: Date.now(), scanning: false, error: null });
+        setShared(DATA_KEY, { pipelines, me, breaker, updated: Date.now(), scanning: false, error: null });
         if (watching()) setShared(WATCHER_KEY, Date.now());
         const counts = {
           staged: pipelines.reduce((n, p) => n + p.commits.filter((c) => c.staged).length, 0),
@@ -305,18 +377,26 @@ export default class Releases extends View {
     return { groups: [...groups.values(), ...others.values()], loose };
   }
 
-  groupList(key, title, color, grouping, repo, me, t) {
+  cutTag(key) {
+    return div().id(`cut-tag-${key}`).flex_none().px(5).rounded(4).text_size(10).font_weight(800).bg(`${GREEN}26`).text_color(GREEN)
+      .tooltip("The release cut: the build the release would ship if it ran now")
+      .child("RELEASE CUT");
+  }
+
+  groupList(key, title, color, grouping, repo, me, t, smoke = null, cutSha = null) {
     const all = this.open.has(key);
     const looseOpen = this.open.has(`loose-${key}`);
-    const shown = all ? grouping.groups : grouping.groups.slice(0, SHOWN_ISSUES);
+    const holdsCut = (g) => Boolean(cutSha) && g.commits.some((c) => c.sha === cutSha);
+    const groups = [...grouping.groups.filter(holdsCut), ...grouping.groups.filter((g) => !holdsCut(g))];
+    const shown = all ? groups : groups.slice(0, SHOWN_ISSUES);
     return v_flex().flex_none().gap(1)
       .child(h_flex().flex_none().mt(8).mb(2).gap(6).items_center()
         .child(this.label(title, color, t))
         .child(div().text_size(10.5).font_weight(700).text_color(t.dim).child(String(grouping.groups.length))))
       .when(!grouping.groups.length && !grouping.loose.length, (el) => el.child(div().px(4).text_size(11.5).text_color(t.dim).child("None")))
       .children(shown.map((g) => v_flex().flex_none().gap(0)
-        .child(this.issueRow(g.issue, t, key, g.commits.length))
-        .children(g.commits.map((c) => this.commitRow(c, repo, me, t, `${key}-${g.issue.identifier}`, true)))))
+        .child(this.issueRow(g.issue, t, key, g.commits.length, Boolean(cutSha) && g.commits.some((c) => c.sha === cutSha)))
+        .children(g.commits.map((c) => this.commitRow(c, repo, me, t, `${key}-${g.issue.identifier}`, true, smoke?.[c.sha], c.sha === cutSha)))))
       .when(grouping.groups.length > SHOWN_ISSUES, (el) => el.child(div().id(`more-${key}`).px(4).py(2).text_size(11.5).text_color(t.accent).cursor_pointer()
         .hover((s) => s.opacity(0.8))
         .on_click((_e, cx) => { all ? this.open.delete(key) : this.open.add(key); cx.notify(); })
@@ -327,8 +407,9 @@ export default class Releases extends View {
           .on_click((_e, cx) => { looseOpen ? this.open.delete(`loose-${key}`) : this.open.add(`loose-${key}`); cx.notify(); })
           .child(svg(`mods/workspace-chrome/chevron-${looseOpen ? "down" : "right"}.svg`).size(10).text_color(t.dim))
           .child(div().text_size(11.5).text_color(t.muted).child(`${plural(grouping.loose.length, "change")} without an issue`))
+          .when(Boolean(cutSha) && grouping.loose.some((c) => c.sha === cutSha), (row) => row.child(this.cutTag(`loose-${key}`)))
           .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(this.looseSummary(grouping.loose))))
-        .when(looseOpen, (el) => el.children(grouping.loose.map((c) => this.commitRow(c, repo, me, t, `${key}-loose`, true)))));
+        .when(looseOpen, (el) => el.children(grouping.loose.map((c) => this.commitRow(c, repo, me, t, `${key}-loose`, true, smoke?.[c.sha], c.sha === cutSha)))));
   }
 
   looseSummary(loose) {
@@ -338,7 +419,7 @@ export default class Releases extends View {
     return bots.length === loose.length ? `all from ${names.join(" and ")}` : `${bots.length} from ${names.join(" and ")}`;
   }
 
-  issueRow(issue, t, key, prs = 0) {
+  issueRow(issue, t, key, prs = 0, cut = false) {
     const mine = Boolean(issue.assignee?.isMe);
     return h_flex().id(`rel-issue-${key}-${issue.identifier}`).flex_none().h(24).px(4).gap(7).items_center().rounded(5)
       .when(Boolean(issue.url), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(() => exec("open", [issue.url])))
@@ -346,12 +427,13 @@ export default class Releases extends View {
       .child(div().flex_none().size(8).rounded_full().bg(issue.state?.color ?? t.dim))
       .child(div().flex_none().text_size(10.5).font_weight(700).text_color(t.dim).child(issue.identifier))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(issue.loose ? t.muted : t.foreground).child(issue.title))
+      .when(cut, (el) => el.child(this.cutTag(`issue-${key}-${issue.identifier}`)))
       .when(!prs && !issue.loose, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("no PR here")))
       .when(!issue.loose, (el) => el.child(div().flex_none().text_size(10.5).font_weight(mine ? 700 : 400).text_color(mine ? t.accent : t.dim)
         .child(mine ? "You" : issue.assignee?.name?.split(" ")[0] ?? "nobody")));
   }
 
-  commitRow(c, repo, me, t, key, nested = false) {
+  commitRow(c, repo, me, t, key, nested = false, smoke = null, cut = false) {
     const mine = Boolean(me) && c.login === me;
     const bot = /\[bot\]$/.test(c.login);
     const url = c.pr ? `https://github.com/${repo}/pull/${c.pr}` : `https://github.com/${repo}/commit/${c.sha}`;
@@ -361,6 +443,15 @@ export default class Releases extends View {
       .child(svg(PR_ICON).size(11).text_color(bot ? t.dim : t.muted))
       .child(div().flex_none().text_size(11).font_weight(700).text_color(t.foreground).child(c.pr ? `#${c.pr}` : c.sha.slice(0, 7)))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(bot ? t.muted : t.foreground).child(c.title))
+      .when(cut, (el) => el.child(this.cutTag(`commit-${key}-${c.sha}`)))
+      .when(Boolean(smoke), (el) => {
+        const [word, color] = SMOKE_WORDS[smoke.state] ?? [smoke.state, null];
+        return el.child(div().id(`smoke-${key}-${c.sha}`).flex_none().px(5).rounded(4).text_size(10.5).font_weight(600)
+          .bg(`${color ?? "#8b949e"}1f`).text_color(color ?? t.dim)
+          .when(Boolean(smoke.url), (tag) => tag.cursor_pointer().tooltip("Open the staging smoke run")
+            .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [smoke.url]); }))
+          .child(word));
+      })
       .child(div().flex_none().text_size(10.5).font_weight(mine ? 700 : 400).text_color(mine ? t.accent : t.dim)
         .child(mine ? "You" : c.login.replace(/\[bot\]$/, "")));
   }
@@ -414,6 +505,37 @@ export default class Releases extends View {
         this.groupList(key, "ISSUES AND THEIR CHANGES", t.dim, this.grouped(detail.issues, detail.commits, p.repo, keys), p.repo, me, t))));
   }
 
+  cutLine(p, t) {
+    const cut = p.cut;
+    if (p.cutError) return div().text_size(11.5).text_color(t.blocked).child(`Couldn't work out the release cut: ${p.cutError}`);
+    if (!cut) return null;
+    if (!cut.sha) {
+      const why = cut.passedOver.slice(0, 3).map((x) => `${x.sha.slice(0, 7)} (${x.reason})`).join(", ");
+      return div().text_size(11.5).text_color(RED).child(`No build to release: no recent main build has a green staging smoke${cut.passedOver.length ? `. Newest: ${why}` : ""}.`);
+    }
+    const sha = (key, value, tip) => div().id(`cut-${key}-${p.id}`).flex_none().font_weight(700).text_color(t.foreground).cursor_pointer()
+      .hover((s) => s.text_color(t.accent)).tooltip(tip)
+      .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [`https://github.com/${p.repo}/commit/${value}`]); })
+      .child(value.slice(0, 7));
+    const live = p.production?.commitSha && cut.sha.startsWith(p.production.commitSha.slice(0, 7));
+    const linearAt = p.upcoming?.commitSha;
+    const differs = linearAt && !cut.sha.startsWith(linearAt.slice(0, 7));
+    const newer = (cut.passedOver ?? []).length;
+    return v_flex().flex_none().gap(3)
+      .child(h_flex().flex_wrap().gap(6).items_center().text_size(11.5).text_color(t.muted)
+        .child(div().flex_none().px(5).rounded(4).text_size(10.5).font_weight(800).bg(`${GREEN}26`).text_color(GREEN).child("RELEASE CUT"))
+        .child(sha("sha", cut.sha, "The build the release would ship if it ran now. Open the commit on GitHub"))
+        .when(Boolean(cut.pairedWith), (el) => el.child(div().child(`the API v2 that platform ${cut.pairedWith.slice(0, 7)} was tested with`)))
+        .child(div().id(`cut-smoke-${p.id}`).flex_none().text_color(GREEN).cursor_pointer().hover((s) => s.opacity(0.8))
+          .tooltip("Open the staging smoke run")
+          .on_click((_e, cx) => { cx.stop_propagation(); if (cut.smokeUrl) exec("open", [cut.smokeUrl]); })
+          .child(`green smoke ${cut.smokeAt ? `${clock(new Date(cut.smokeAt))}, ${ago(cut.smokeAt)}` : ""}`))
+        .when(Boolean(cut.paired), (el) => el.child(div().child("with API v2")).child(sha("pair", cut.paired, "The API v2 build it was tested with on staging"))))
+      .when(Boolean(live), (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Nothing new: production already runs this build.")))
+      .when(Boolean(differs), (el) => el.child(div().text_size(11.5).text_color(AMBER).child(`Linear's open release points at ${linearAt?.slice(0, 7)}; the release would ship ${cut.sha.slice(0, 7)}.`)))
+      .when(newer > 0, (el) => el.child(div().text_size(11.5).text_color(t.dim).child(`${plural(newer, "newer build")} passed over: ${cut.passedOver.slice(0, 3).map((x) => `${x.sha.slice(0, 7)} (${x.reason})`).join(", ")}`)));
+  }
+
   box(color, t) {
     return v_flex().flex_none().p(10).gap(4).rounded(8).bg(`${color}12`).border_1().border_color(`${color}55`);
   }
@@ -440,6 +562,8 @@ export default class Releases extends View {
           .child(`Expected release ${day(new Date(next.date))} ${clock(new Date(next.date))}, ${until(new Date(next.date))}`)))
         .child(this.linearLink(p.url, "Linear", t, `pipe-${p.id}`)))
       .when(Boolean(p.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(p.error ?? "")))
+      .when(this.breaker === "failure" && Boolean(p.cut || p.cutError) && !p.cut?.pairedWith, (el) => el.child(div().text_size(11.5).font_weight(700).text_color(RED)
+        .child("The staging circuit breaker is open: the staging smoke is red on main, so the release won't run.")))
       .when(Boolean(p.production), (el) => el.child(this.box(GREEN, t)
         .child(h_flex().id(`prod-head-${p.id}`).gap(8).items_center().cursor_pointer()
           .on_click((_e, cx) => this.toggle(`prod-${p.id}`, false, cx))
@@ -462,14 +586,15 @@ export default class Releases extends View {
           .child(div().flex_1())
           .child(this.shaLink(p.repo, p.upcoming.commitSha, t, `next-${p.id}`))
           .child(this.linearLink(p.upcoming.url, plural(p.upcoming.issueCount ?? p.issues.length, "issue"), t, `next-${p.id}`)))
-        .when(this.isOpen(`next-${p.id}`, true), (box) => box.child(this.groupList(`staged-${p.id}`, "ISSUES AND THEIR CHANGES", t.dim, this.grouped(p.issues, staged, p.repo, keys), p.repo, me, t)))))
+        .when(Boolean(this.cutLine(p, t)), (box) => box.child(this.cutLine(p, t)))
+        .when(this.isOpen(`next-${p.id}`, true), (box) => box.child(this.groupList(`staged-${p.id}`, "ISSUES AND THEIR CHANGES", t.dim, this.grouped(p.issues, staged, p.repo, keys), p.repo, me, t, null, p.cut?.sha ?? null)))))
       .when(waiting.length > 0, (el) => el.child(this.box(AMBER, t)
         .child(h_flex().id(`wait-head-${p.id}`).gap(8).items_center().cursor_pointer()
           .on_click((_e, cx) => this.toggle(`wait-${p.id}`, true, cx))
           .child(this.chevron(this.isOpen(`wait-${p.id}`, true), t))
           .child(this.label("ON MAIN, NOT IN STAGING YET", AMBER, t))
-          .child(div().text_size(11.5).text_color(t.muted).child("waiting for a green staging smoke")))
-        .when(this.isOpen(`wait-${p.id}`, true), (box) => box.child(this.groupList(`waiting-${p.id}`, "ISSUES AND THEIR CHANGES", t.dim, this.grouped([], waiting, p.repo, keys), p.repo, me, t)))))
+          .child(div().text_size(11.5).text_color(t.muted).child(p.cut?.pairedWith ? "waiting for a platform build to pass the staging smoke with them" : "waiting for a green staging smoke")))
+        .when(this.isOpen(`wait-${p.id}`, true), (box) => box.child(this.groupList(`waiting-${p.id}`, "ISSUES AND THEIR CHANGES", t.dim, this.grouped([], waiting, p.repo, keys), p.repo, me, t, p.smoke)))))
       .when(p.history.length > 0, (el) => el.child(v_flex().flex_none().gap(1)
         .child(div().mt(2).mb(2).child(this.label("EARLIER RELEASES", t.dim, t)))
         .children(p.history.map((r) => this.historyRow(p, r, me, t, keys)))));
@@ -486,6 +611,7 @@ export default class Releases extends View {
         .child(div().text_size(15).font_weight(700).text_color(t.foreground).child("Releases"))
         .child(div().text_size(12).text_color(t.dim).child("What's in production, in staging, and waiting"))
         .child(this.switchBadge(t))
+        .children(this.flags.map((f, i) => f ? this.variableBadge(`rel-flag-${i}`, f, f.label, t) : div()))
         .child(div().flex_1())
         .child(div().child(status))
         .child(div().id("rel-refresh").px(8).py(3).rounded(5).cursor_pointer().bg(t.raised).text_color(t.foreground)
@@ -498,6 +624,7 @@ export default class Releases extends View {
     }
     if (!data.pipelines.length) return root.child(div().px(20).py(14).text_size(12.5).text_color(t.dim).child("Your Linear workspace has no release pipelines."));
     const keys = new Set(data.pipelines.flatMap((p) => p.issues.map((i) => i.team?.key ?? i.identifier.split("-")[0])));
+    this.breaker = data.breaker ?? null;
     return root.child(v_flex().id("rel-list").flex_1().min_h(0).overflow_y_scrollbar()
       .child(h_flex().w_full().px(64).pb(20).gap(14).items_start()
         .children(data.pipelines.map((p) => this.pipeline(p, data.me, t, keys)))));
