@@ -14,6 +14,8 @@ export const COUNTS_KEY = "ci.counts";
 export const REFRESH_KEY = "ci.refresh";
 export const WATCHER_KEY = "ci.watcher";
 const STATES_KEY = "ci.states";
+const CONFLICTS_KEY = "ci.conflicts";
+export const PROBLEMS_KEY = "github.problems";
 const VIEW = { stack: "tennis-views", child: "tennis-github" };
 const CHECK_ICON = "mods/workspace-chrome/check.svg";
 const X_ICON = "mods/workspace-chrome/x.svg";
@@ -30,6 +32,7 @@ const SUITES = `checkSuites(first: 30) { nodes { status conclusion app { name }
   checkRuns(first: 30) { nodes { databaseId name status conclusion startedAt completedAt detailsUrl } } } }`;
 const QUERY = `query { search(query: "author:@me is:pr is:open archived:false", type: ISSUE, first: 30) { nodes { ... on PullRequest {
   id number title url isDraft updatedAt headRefName repository { nameWithOwner }
+  mergeable isInMergeQueue autoMergeRequest { enabledAt }
   mergeQueueEntry { position state estimatedTimeToMerge headCommit { ${SUITES} } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } ${SUITES} } } }
 } } } }`;
@@ -47,12 +50,42 @@ const RANK = { failed: 0, running: 1, queued: 1, cancelled: 2, passed: 3, none: 
 const pad = (n) => String(n).padStart(2, "0");
 const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
 
-function span(ms) {
+export function span(ms) {
   const seconds = Math.max(0, Math.round(ms / 1000));
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}m ${pad(seconds % 60)}s`;
   return `${Math.floor(minutes / 60)}h ${pad(minutes % 60)}m`;
+}
+
+export async function fetchSteps(repo, jobId) {
+  const r = await exec("gh", ["api", `repos/${repo}/actions/jobs/${jobId}`, "--jq", ".steps"], { timeout: 30000 })
+    .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+  if (r.code !== 0) return { error: /Not Found|404/.test(r.stderr ?? "") ? "This check has no steps on GitHub Actions." : (r.stderr ?? "").trim() || "Could not load the steps." };
+  const steps = JSON.parse(r.stdout || "[]").map((s) => ({
+    number: s.number, name: s.name, state: stateOf((s.status ?? "").toUpperCase(), (s.conclusion ?? "").toUpperCase()),
+    startedAt: s.started_at, completedAt: s.completed_at,
+  }));
+  return { steps };
+}
+
+export function stepsBox(id, entry, now, t) {
+  const box = v_flex().id(id).flex_none().ml(22).mt(2).py(4).px(6).gap(1).rounded(6).bg(t.background).border_1().border_color(t.border);
+  if (!entry || entry.loading) return box.child(div().px(4).py(3).text_size(11).text_color(t.dim).child("Loading the steps..."));
+  if (entry.error) return box.child(div().px(4).py(3).text_size(11).text_color(t.dim).child(entry.error));
+  if (!entry.steps.length) return box.child(div().px(4).py(3).text_size(11).text_color(t.dim).child("No steps yet."));
+  return box.children(entry.steps.map((s) => {
+    const style = STYLE[s.state] ?? STYLE.none;
+    const time = s.startedAt ? (s.completedAt ? span(new Date(s.completedAt) - new Date(s.startedAt)) : `${span(now - new Date(s.startedAt))} so far`) : "";
+    const quiet = s.state === "skipped";
+    return h_flex().flex_none().h(20).px(4).gap(7).items_center().rounded(4).text_size(11)
+      .when(s.state === "failed", (el) => el.bg(`${RED}14`))
+      .child(svg(style.icon).size(10).text_color(style.color))
+      .child(div().flex_none().w(18).text_color(t.dim).child(String(s.number)))
+      .child(div().flex_1().min_w(0).truncate().text_color(quiet ? t.dim : s.state === "failed" ? t.foreground : t.muted)
+        .font_weight(s.state === "failed" ? 700 : 400).child(s.name))
+      .child(div().flex_none().text_color(s.state === "running" ? AMBER : t.dim).child(time));
+  }));
 }
 
 function stateOf(status, conclusion) {
@@ -122,6 +155,8 @@ function toPr(node) {
     title: node.title,
     url: node.url,
     draft: node.isDraft,
+    conflicts: node.mergeable === "CONFLICTING",
+    queued: Boolean(node.isInMergeQueue || node.autoMergeRequest),
     branch: node.headRefName,
     updatedAt: node.updatedAt,
     workflows,
@@ -152,6 +187,15 @@ export async function fetchChecks() {
   if (body.errors?.length && !body.data) throw new Error(body.errors[0].message);
   return (body.data?.search?.nodes ?? []).filter((n) => n?.id).map(toPr)
     .sort((a, b) => RANK[a.state] - RANK[b.state] || b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export function problemsOf(prs) {
+  return prs
+    .filter((pr) => !pr.draft && (pr.conflicts || pr.state === "failed" || pr.queue?.overall === "failed"))
+    .map((pr) => ({
+      id: pr.id, repo: pr.repo, number: pr.number, title: pr.title, url: pr.url, conflicts: pr.conflicts, queued: pr.queued,
+      failing: [...pr.workflows, ...(pr.queue?.workflows ?? [])].filter((w) => w.state === "failed").map((w) => w.name),
+    }));
 }
 
 export function checkCounts(prs) {
@@ -188,6 +232,20 @@ export class ChecksPanel {
     }
     this.states = now;
     localStorage.setItem(STATES_KEY, JSON.stringify(now));
+    const before = this.conflicts ?? JSON.parse(localStorage.getItem(CONFLICTS_KEY) ?? "null");
+    const conflicting = prs.filter((pr) => pr.conflicts && !pr.draft).map((pr) => pr.id);
+    if (before) {
+      for (const pr of prs.filter((p) => p.conflicts && !p.draft && !before.includes(p.id)).slice(0, 3)) {
+        notify({
+          title: `Merge conflicts: ${pr.repo.split("/")[1]} #${pr.number}`,
+          body: `${pr.title}${pr.queued ? ". It can't merge until they're fixed." : ""}`,
+          level: "error",
+          action: { name: "layout.select", args: VIEW },
+        });
+      }
+    }
+    this.conflicts = conflicting;
+    localStorage.setItem(CONFLICTS_KEY, JSON.stringify(conflicting));
   }
 
 
@@ -290,18 +348,41 @@ export class ChecksPanel {
         .when(more > 0, (el) => el.child(div().flex_none().text_color(t.dim).child(`and ${more} more`))));
   }
 
+  toggleSteps(pr, job, cx) {
+    const key = String(job.id);
+    this.steps ??= new Map();
+    if (this.steps.has(key)) {
+      this.steps.delete(key);
+      cx.notify();
+      return;
+    }
+    this.steps.set(key, { loading: true });
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const entry = await fetchSteps(pr.repo, key);
+      if (!this.steps.has(key)) return;
+      this.steps.set(key, entry);
+      cx.notify();
+    });
+  }
+
   jobRow(pr, job, now, t) {
     const failed = job.state === "failed";
     const showing = this.logs.has(String(job.id));
+    const stepsOpen = this.steps?.has(String(job.id)) ?? false;
     const time = job.startedAt ? (job.completedAt ? span(new Date(job.completedAt) - new Date(job.startedAt)) : `${span(now - new Date(job.startedAt))} so far`) : "";
     return v_flex().flex_none().gap(2)
-      .child(h_flex().id(`job-${job.id}`).flex_none().ml(22).h(22).gap(7).items_center().text_size(11.5)
+      .child(h_flex().id(`job-${job.id}`).flex_none().ml(12).pl(4).h(22).gap(7).items_center().rounded(4).text_size(11.5).cursor_pointer()
+        .hover((s) => s.bg(t.hover)).tooltip(stepsOpen ? "Hide the steps" : "Show the steps")
+        .on_click((_e, cx) => this.toggleSteps(pr, job, cx))
+        .child(svg(`mods/workspace-chrome/chevron-${stepsOpen ? "down" : "right"}.svg`).size(8).text_color(t.dim))
         .child(this.icon(job.state, 10))
         .child(div().min_w(0).truncate().text_color(failed ? t.foreground : t.muted).child(job.name))
         .child(div().flex_none().text_color(t.dim).child(time))
         .child(div().flex_1())
         .when(failed, (el) => el.child(this.button(`show-log-${job.id}`, showing ? "Hide log" : "Show log", t, (cx) => this.toggleLog(pr, job, cx))))
         .child(this.link(`open-${job.id}`, "Open", job.url, t)))
+      .when(stepsOpen, (el) => el.child(stepsBox(`steps-${job.id}`, this.steps.get(String(job.id)), now, t)))
       .when(showing, (el) => el.child(this.logBox(pr, job, t)));
   }
 

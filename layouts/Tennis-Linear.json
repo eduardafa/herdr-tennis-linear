@@ -216,7 +216,10 @@
           "type": "block",
           "background": "background",
           "content": {
-            "mod": "github-prs"
+            "mod": "github-prs",
+            "props": {
+              "linear": true
+            }
           }
         },
         {

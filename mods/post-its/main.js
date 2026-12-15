@@ -51,6 +51,8 @@ const RELEASES_KEY = "releases.counts";
 const VIEW_PREFS_KEY = "postits.viewPrefs";
 const viewPrefs = () => shared(VIEW_PREFS_KEY) ?? { hidden: [], counts: true, views: [] };
 const FRESH_PRS_KEY = "github.fresh";
+const PROBLEMS_KEY = "github.problems";
+const FIX_RED = "#f85149";
 const NEW_GREEN = "#3fb950";
 const UNDO_MS = 10000;
 const REPEATS = [
@@ -1658,8 +1660,27 @@ export default class PostIts extends View {
       .when(dueToday > 0, (el) => el.child(count(dueToday, NOTE_YELLOW, "Due today")));
   }
 
+  trackProblems(github, cx) {
+    const problems = shared(PROBLEMS_KEY) ?? [];
+    const keys = problems.flatMap((p) => [p.conflicts ? `${p.id}:conflicts` : null, p.failing.length ? `${p.id}:failing` : null]).filter(Boolean);
+    if (!this.problemSeen) this.problemSeen = new Set(JSON.parse(localStorage.getItem("post-its.problemSeen") ?? "[]"));
+    if (this.activeView() === github && keys.some((k) => !this.problemSeen.has(k))) {
+      this.problemSeen = new Set(keys);
+      localStorage.setItem("post-its.problemSeen", JSON.stringify(keys));
+    }
+    const unseen = keys.filter((k) => !this.problemSeen.has(k)).length;
+    const tip = problems.map((p) => `${p.repo.split("/")[1]} #${p.number}: ${[p.conflicts ? "merge conflicts" : null, p.failing.length ? `${p.failing.length === 1 ? p.failing[0] : `${p.failing.length} checks`} failing` : null].filter(Boolean).join(", ")}${p.queued ? " (queued to merge)" : ""}`).join("\n");
+    if (problems.length !== (this.fixCount ?? 0) || unseen !== (this.fixUnseen ?? 0) || tip !== this.fixTip) {
+      this.fixCount = problems.length;
+      this.fixUnseen = unseen;
+      this.fixTip = tip;
+      cx.notify();
+    }
+  }
+
   trackPrs(cx) {
     const { github } = props();
+    if (github) this.trackProblems(github, cx);
     const ids = shared(GITHUB_KEY)?.ids;
     if (!github || !ids) return;
     if (!this.prSeen) {
@@ -1814,7 +1835,12 @@ export default class PostIts extends View {
             if (this.tabDragged) { this.tabDragged = false; return; }
             run("layout.select", { stack, child });
           })
-          .child(div().text_size(12.5).font_weight(800).text_color(child === github && this.newPrs ? NEW_GREEN : on ? t.foreground : t.muted).child(labels[child]))
+          .child(div().text_size(12.5).font_weight(800).text_color(child === github && this.fixUnseen ? FIX_RED : child === github && this.newPrs ? NEW_GREEN : on ? t.foreground : t.muted).child(labels[child]))
+          .when(child === github && this.fixCount > 0, (el) => el.child(h_flex().id("fix-prs").flex_none().h(18).px(7).gap(5).items_center().rounded(9)
+            .bg(FIX_RED).text_color("#0d1117").text_size(10.5).font_weight(800)
+            .tooltip(`Your PRs that need fixing:\n${this.fixTip}`)
+            .child(div().size(6).rounded(3).bg("#0d1117").when(this.fixUnseen > 0, (dot) => dot.loop("opacity", { from: 0.3, to: 1, period: 900 })))
+            .child(`${this.fixCount} TO FIX`)))
           .when(child === github && this.newPrs > 0, (el) => el.child(h_flex().id("new-prs").flex_none().h(18).px(7).gap(5).items_center().rounded(9)
             .bg(NEW_GREEN).text_color("#0d1117").text_size(10.5).font_weight(800)
             .tooltip(`${this.newPrs} new pull request${this.newPrs === 1 ? "" : "s"} for you since you last looked`)
