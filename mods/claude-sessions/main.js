@@ -10,7 +10,7 @@ const FIELD = "\x1f";
 const LIST_SCRIPT = `
 for f in $(ls -t "$HOME"/.claude/projects/*/*.jsonl 2>/dev/null | head -n ${LIST_LIMIT}); do
   id=$(basename "$f" .jsonl)
-  at=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f")
+  at=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f")
   head=$(head -c 60000 "$f")
   tail=$(tail -c 400000 "$f")
   cwd=$(printf '%s' "$head" | grep -m1 -o '"cwd":"[^"]*"')

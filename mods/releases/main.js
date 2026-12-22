@@ -2,6 +2,37 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { theme, exec, props, checking, setShared, shared, notify } from "herdr";
 
+// Works on macOS and Linux: the Keychain or the Secret Service keyring (secret-tool),
+// open or xdg-open, and pbcopy or wl-copy / xclip / xsel.
+let onMac = null;
+let platformCheck = null;
+const isMac = () => (platformCheck ??= exec("uname", ["-s"])
+  .then((r) => (onMac = r.stdout.trim() === "Darwin"))
+  .catch(() => (onMac = false)));
+const keyStore = () => (onMac ? "Keychain" : "keyring");
+
+async function readKeychain(service) {
+  if (await isMac()) return exec("security", ["find-generic-password", "-s", service, "-w"]);
+  try {
+    return await exec("secret-tool", ["lookup", "service", service]);
+  } catch {
+    return { code: 1, stdout: "", stderr: "secret-tool isn't installed: sudo apt install libsecret-tools" };
+  }
+}
+
+async function openUrl(url) {
+  return exec((await isMac()) ? "open" : "xdg-open", [url]);
+}
+
+const LINUX_COPY = 'if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null; then printf %s "$1" | wl-copy; '
+  + 'elif command -v xclip >/dev/null; then printf %s "$1" | xclip -selection clipboard; '
+  + 'elif command -v xsel >/dev/null; then printf %s "$1" | xsel --clipboard --input; '
+  + 'else echo "No clipboard tool: install wl-clipboard (Wayland) or xclip (X11)" >&2; exit 1; fi';
+
+async function copyText(text) {
+  return exec("sh", ["-c", (await isMac()) ? 'printf %s "$1" | pbcopy' : LINUX_COPY, "sh", text]);
+}
+
 const KEYCHAIN_SERVICE = "herdr-linear";
 const LINEAR_API = "https://api.linear.app/graphql";
 const REFRESH_MS = 300000;
@@ -91,8 +122,8 @@ function fromSchedule(schedule) {
 }
 
 async function linear(query, variables) {
-  const key = await exec("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]);
-  if (key.code !== 0 || !key.stdout.trim()) throw new Error("No Linear key in the Keychain. Connect Linear as the README says, then press Refresh.");
+  const key = await readKeychain(KEYCHAIN_SERVICE);
+  if (key.code !== 0 || !key.stdout.trim()) throw new Error(`No Linear key in the ${keyStore()}. Connect Linear as the README says, then press Refresh.`);
   const response = await fetch(LINEAR_API, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: key.stdout.trim() },
@@ -252,7 +283,7 @@ export default class Releases extends View {
     return h_flex().id(id).flex_none().h(26).px(10).gap(6).items_center().rounded(13).text_size(12).font_weight(700)
       .bg(`${color}1f`).border_1().border_color(`${color}66`).text_color(t.foreground).cursor_pointer()
       .tooltip(a.error ?? `${a.variable} is ${a.value} in ${a.repo}${changed}. Click to open the repo's Actions variables.`)
-      .on_click(() => exec("open", [`https://github.com/${a.repo}/settings/variables/actions`]))
+      .on_click(() => openUrl(`https://github.com/${a.repo}/settings/variables/actions`))
       .child(div().size(8).rounded_full().bg(color))
       .child(text);
   }
@@ -342,14 +373,14 @@ export default class Releases extends View {
     return div().id(`sha-${key}-${sha}`).flex_none().text_size(11).text_color(t.dim).cursor_pointer()
       .hover((s) => s.text_color(t.foreground))
       .tooltip(repo ? "Open the commit on GitHub" : "Commit")
-      .when(Boolean(repo), (el) => el.on_click((_e, cx) => { cx.stop_propagation(); exec("open", [`https://github.com/${repo}/commit/${sha}`]); }))
+      .when(Boolean(repo), (el) => el.on_click((_e, cx) => { cx.stop_propagation(); openUrl(`https://github.com/${repo}/commit/${sha}`); }))
       .child(sha.slice(0, 7));
   }
 
   linearLink(url, text, t, key) {
     return div().id(`lin-${key}`).flex_none().text_size(11).text_color(t.dim).cursor_pointer()
       .hover((s) => s.text_color(t.foreground))
-      .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [url]); })
+      .on_click((_e, cx) => { cx.stop_propagation(); openUrl(url); })
       .child(text);
   }
 
@@ -422,7 +453,7 @@ export default class Releases extends View {
   issueRow(issue, t, key, prs = 0, cut = false) {
     const mine = Boolean(issue.assignee?.isMe);
     return h_flex().id(`rel-issue-${key}-${issue.identifier}`).flex_none().h(24).px(4).gap(7).items_center().rounded(5)
-      .when(Boolean(issue.url), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(() => exec("open", [issue.url])))
+      .when(Boolean(issue.url), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(() => openUrl(issue.url)))
       .when(issue.loose, (el) => el.tooltip("Named in a commit, but not on this release in Linear"))
       .child(div().flex_none().size(8).rounded_full().bg(issue.state?.color ?? t.dim))
       .child(div().flex_none().text_size(10.5).font_weight(700).text_color(t.dim).child(issue.identifier))
@@ -439,7 +470,7 @@ export default class Releases extends View {
     const url = c.pr ? `https://github.com/${repo}/pull/${c.pr}` : `https://github.com/${repo}/commit/${c.sha}`;
     return h_flex().id(`rel-commit-${key}-${c.sha}`).flex_none().h(24).px(4).gap(7).items_center().rounded(5).cursor_pointer()
       .when(nested, (el) => el.ml(15))
-      .hover((s) => s.bg(t.hover)).on_click(() => exec("open", [url]))
+      .hover((s) => s.bg(t.hover)).on_click(() => openUrl(url))
       .child(svg(PR_ICON).size(11).text_color(bot ? t.dim : t.muted))
       .child(div().flex_none().text_size(11).font_weight(700).text_color(t.foreground).child(c.pr ? `#${c.pr}` : c.sha.slice(0, 7)))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(bot ? t.muted : t.foreground).child(c.title))
@@ -449,7 +480,7 @@ export default class Releases extends View {
         return el.child(div().id(`smoke-${key}-${c.sha}`).flex_none().px(5).rounded(4).text_size(10.5).font_weight(600)
           .bg(`${color ?? "#8b949e"}1f`).text_color(color ?? t.dim)
           .when(Boolean(smoke.url), (tag) => tag.cursor_pointer().tooltip("Open the staging smoke run")
-            .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [smoke.url]); }))
+            .on_click((_e, cx) => { cx.stop_propagation(); openUrl(smoke.url); }))
           .child(word));
       })
       .child(div().flex_none().text_size(10.5).font_weight(mine ? 700 : 400).text_color(mine ? t.accent : t.dim)
@@ -515,7 +546,7 @@ export default class Releases extends View {
     }
     const sha = (key, value, tip) => div().id(`cut-${key}-${p.id}`).flex_none().font_weight(700).text_color(t.foreground).cursor_pointer()
       .hover((s) => s.text_color(t.accent)).tooltip(tip)
-      .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [`https://github.com/${p.repo}/commit/${value}`]); })
+      .on_click((_e, cx) => { cx.stop_propagation(); openUrl(`https://github.com/${p.repo}/commit/${value}`); })
       .child(value.slice(0, 7));
     const live = p.production?.commitSha && cut.sha.startsWith(p.production.commitSha.slice(0, 7));
     const linearAt = p.upcoming?.commitSha;
@@ -528,7 +559,7 @@ export default class Releases extends View {
         .when(Boolean(cut.pairedWith), (el) => el.child(div().child(`the API v2 that platform ${cut.pairedWith.slice(0, 7)} was tested with`)))
         .child(div().id(`cut-smoke-${p.id}`).flex_none().text_color(GREEN).cursor_pointer().hover((s) => s.opacity(0.8))
           .tooltip("Open the staging smoke run")
-          .on_click((_e, cx) => { cx.stop_propagation(); if (cut.smokeUrl) exec("open", [cut.smokeUrl]); })
+          .on_click((_e, cx) => { cx.stop_propagation(); if (cut.smokeUrl) openUrl(cut.smokeUrl); })
           .child(`green smoke ${cut.smokeAt ? `${clock(new Date(cut.smokeAt))}, ${ago(cut.smokeAt)}` : ""}`))
         .when(Boolean(cut.paired), (el) => el.child(div().child("with API v2")).child(sha("pair", cut.paired, "The API v2 build it was tested with on staging"))))
       .when(Boolean(live), (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Nothing new: production already runs this build.")))

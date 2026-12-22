@@ -2,6 +2,37 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { theme, exec, run, spaces, panes, props, checking, setShared, shared, notify } from "herdr";
 
+// Works on macOS and Linux: the Keychain or the Secret Service keyring (secret-tool),
+// open or xdg-open, and pbcopy or wl-copy / xclip / xsel.
+let onMac = null;
+let platformCheck = null;
+const isMac = () => (platformCheck ??= exec("uname", ["-s"])
+  .then((r) => (onMac = r.stdout.trim() === "Darwin"))
+  .catch(() => (onMac = false)));
+const keyStore = () => (onMac ? "Keychain" : "keyring");
+
+async function readKeychain(service) {
+  if (await isMac()) return exec("security", ["find-generic-password", "-s", service, "-w"]);
+  try {
+    return await exec("secret-tool", ["lookup", "service", service]);
+  } catch {
+    return { code: 1, stdout: "", stderr: "secret-tool isn't installed: sudo apt install libsecret-tools" };
+  }
+}
+
+async function openUrl(url) {
+  return exec((await isMac()) ? "open" : "xdg-open", [url]);
+}
+
+const LINUX_COPY = 'if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null; then printf %s "$1" | wl-copy; '
+  + 'elif command -v xclip >/dev/null; then printf %s "$1" | xclip -selection clipboard; '
+  + 'elif command -v xsel >/dev/null; then printf %s "$1" | xsel --clipboard --input; '
+  + 'else echo "No clipboard tool: install wl-clipboard (Wayland) or xclip (X11)" >&2; exit 1; fi';
+
+async function copyText(text) {
+  return exec("sh", ["-c", (await isMac()) ? 'printf %s "$1" | pbcopy' : LINUX_COPY, "sh", text]);
+}
+
 const LOCAL_MS = 60000;
 const REMOTE_MS = 180000;
 const POLL_MS = 500;
@@ -179,7 +210,7 @@ function titleKey(title) {
 }
 
 async function fetchLinear(keys, urls) {
-  const key = await exec("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]);
+  const key = await readKeychain(KEYCHAIN_SERVICE);
   if (key.code !== 0 || !key.stdout.trim()) return null;
   if (!keys.length && !urls.length) return { issues: {}, attached: {} };
   const fields = "identifier title url state { name type color }";
@@ -395,7 +426,7 @@ export default class Worktrees extends View {
   }
 
   copy(text, title) {
-    exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", text])
+    copyText(text)
       .then((r) => notify(r.code === 0
         ? { title, body: text, level: "success", timeout: 3000 }
         : { title: "Couldn't copy", body: r.stderr.trim(), level: "error" }));
@@ -464,7 +495,7 @@ export default class Worktrees extends View {
       .hover((s) => s.bg(t.hover))
       .tooltip(`Open PR #${pr.number} on GitHub`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [pr.url]); })
+      .on_click((_e, cx) => { cx.stop_propagation(); openUrl(pr.url); })
       .child(svg(PR_ICON).size(11).text_color(state.color))
       .child(div().flex_none().text_size(11.5).font_weight(700).text_color(t.foreground).child(`#${pr.number}`))
       .child(this.badge(state.text, state.color, t))
@@ -484,7 +515,7 @@ export default class Worktrees extends View {
       .hover((s) => s.bg(`${color}33`))
       .tooltip(`${issue.identifier} ${issue.state?.name ?? ""}: ${issue.title}. Found from ${how}. Click to open it in Linear.`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [issue.url]); })
+      .on_click((_e, cx) => { cx.stop_propagation(); openUrl(issue.url); })
       .child(div().size(7).rounded_full().bg(color))
       .child(div().text_size(10.5).font_weight(700).text_color(t.foreground).child(issue.identifier));
   }
@@ -495,7 +526,7 @@ export default class Worktrees extends View {
       .hover((s) => s.bg(t.hover))
       .tooltip(`Open ${issue.identifier} in Linear`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [issue.url]); })
+      .on_click((_e, cx) => { cx.stop_propagation(); openUrl(issue.url); })
       .child(div().flex_none().size(8).rounded_full().bg(color))
       .child(div().flex_none().text_size(11.5).font_weight(700).text_color(t.foreground).child(issue.identifier))
       .child(div().flex_none().text_size(11).text_color(color).child(issue.state?.name ?? ""))

@@ -19,10 +19,15 @@ Or copy `layouts/`, `mods/` and `themes/` into `~/.config/herdr-app/`, merge `ke
 macOS only.
 
 1. In Linear, create a personal API key: Settings > Account > Security & access > Personal API keys. Give it write access if you want to change issues from Herdr.
-2. Store it in your Keychain. In a terminal, run this and paste the key at both prompts:
-   ```
-   security add-generic-password -s herdr-linear -a linear -w
-   ```
+2. Store it. In a terminal, run this and paste the key when asked:
+   - macOS, in the Keychain (it asks twice):
+     ```
+     security add-generic-password -s herdr-linear -a linear -w
+     ```
+   - Linux, in the keyring (GNOME Keyring or KWallet). Needs `libsecret-tools`, and `wl-clipboard` or `xclip` for copying:
+     ```
+     secret-tool store --label="Herdr Linear" service herdr-linear account linear
+     ```
 3. Click Refresh in the "Order of play" panel.
 
 ## Serve

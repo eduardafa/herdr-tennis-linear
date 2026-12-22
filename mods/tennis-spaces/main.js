@@ -70,7 +70,7 @@ export default class Spaces extends View {
       this.playerName = home().split("/").pop();
       cx.spawn(async (cx) => {
         try {
-          const r = await exec("id", ["-F"]);
+          const r = await exec("sh", ["-c", 'id -F 2>/dev/null || getent passwd "$(id -un)" | cut -d: -f5 | cut -d, -f1']);
           if (r.code === 0 && r.stdout.trim()) this.playerName = r.stdout.trim();
         } catch {}
         cx.notify();

@@ -2,6 +2,37 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
 import { theme, exec, run, props, checking, setShared, shared, notify, panes, openOverlay } from "herdr";
 
+// Works on macOS and Linux: the Keychain or the Secret Service keyring (secret-tool),
+// open or xdg-open, and pbcopy or wl-copy / xclip / xsel.
+let onMac = null;
+let platformCheck = null;
+const isMac = () => (platformCheck ??= exec("uname", ["-s"])
+  .then((r) => (onMac = r.stdout.trim() === "Darwin"))
+  .catch(() => (onMac = false)));
+const keyStore = () => (onMac ? "Keychain" : "keyring");
+
+async function readKeychain(service) {
+  if (await isMac()) return exec("security", ["find-generic-password", "-s", service, "-w"]);
+  try {
+    return await exec("secret-tool", ["lookup", "service", service]);
+  } catch {
+    return { code: 1, stdout: "", stderr: "secret-tool isn't installed: sudo apt install libsecret-tools" };
+  }
+}
+
+async function openUrl(url) {
+  return exec((await isMac()) ? "open" : "xdg-open", [url]);
+}
+
+const LINUX_COPY = 'if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null; then printf %s "$1" | wl-copy; '
+  + 'elif command -v xclip >/dev/null; then printf %s "$1" | xclip -selection clipboard; '
+  + 'elif command -v xsel >/dev/null; then printf %s "$1" | xsel --clipboard --input; '
+  + 'else echo "No clipboard tool: install wl-clipboard (Wayland) or xclip (X11)" >&2; exit 1; fi';
+
+async function copyText(text) {
+  return exec("sh", ["-c", (await isMac()) ? 'printf %s "$1" | pbcopy' : LINUX_COPY, "sh", text]);
+}
+
 const KEYCHAIN_SERVICE = "herdr-linear";
 const LINEAR_API = "https://api.linear.app/graphql";
 const REFRESH_MS = 60000;
@@ -111,8 +142,8 @@ function ago(iso) {
 }
 
 async function linear(query, variables) {
-  const key = await exec("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]);
-  if (key.code !== 0 || !key.stdout.trim()) throw new Error("No Linear key in the Keychain. Connect Linear as the README says, then press Refresh.");
+  const key = await readKeychain(KEYCHAIN_SERVICE);
+  if (key.code !== 0 || !key.stdout.trim()) throw new Error(`No Linear key in the ${keyStore()}. Connect Linear as the README says, then press Refresh.`);
   const response = await fetch(LINEAR_API, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: key.stdout.trim() },
@@ -596,7 +627,7 @@ export default class LinearBoard extends View {
           .on_click((_e, cx) => this.choose("initiative", i.id, cx))
           .child(i.name)))))
       .child(h_flex().flex_none().mt(10).gap(6)
-        .when(Boolean(item.url), (el) => el.child(button("lp-open", "Open in Linear", () => exec("open", [item.url])))))
+        .when(Boolean(item.url), (el) => el.child(button("lp-open", "Open in Linear", () => openUrl(item.url)))))
       .child(this.section("LATEST UPDATE", t));
     if (detail.loading && !detail.loaded) body = body.child(div().flex_none().text_size(12).text_color(t.dim).child("Loading..."));
     else if (detail.error && !detail.loaded) body = body.child(div().flex_none().text_size(12).text_color(t.blocked).child(detail.error));
@@ -624,7 +655,7 @@ export default class LinearBoard extends View {
       if (isProject) body = body.child(this.section(`ISSUES (${open.length} open${doneCount ? `, ${doneCount} done` : ""}${mine ? `, ${mine} yours` : ""})`, t))
         .when(!open.length, (el) => el.child(div().flex_none().text_size(12).text_color(t.dim).child("No open issues.")))
         .children(open.map((i) => h_flex().id(`lp-issue-${i.id}`).flex_none().h(24).px(6).gap(7).items_center().rounded(5).cursor_pointer()
-          .hover((s) => s.bg(t.hover)).tooltip("Open in Linear").on_click(() => exec("open", [i.url]))
+          .hover((s) => s.bg(t.hover)).tooltip("Open in Linear").on_click(() => openUrl(i.url))
           .child(div().flex_none().size(8).rounded_full().bg(i.state.color ?? t.dim))
           .child(div().flex_none().text_size(10.5).text_color(t.dim).child(i.identifier))
           .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(i.title))
@@ -873,7 +904,7 @@ export default class LinearBoard extends View {
   }
 
   copy(text, title) {
-    exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", text])
+    copyText(text)
       .then((r) => notify(r.code === 0 ? { title, body: text, level: "success", timeout: 3000 } : { title: "Couldn't copy", body: r.stderr.trim(), level: "error" }));
   }
 
@@ -898,7 +929,7 @@ export default class LinearBoard extends View {
   prChip(pr, t, key) {
     const style = PR_STATUS[pr.status] ?? PR_STATUS.open;
     const ci = pr.ci && pr.status !== "merged" && pr.status !== "closed" ? CI_STYLE[pr.ci] : null;
-    return this.chip(`pr-${key}-${pr.url}`, PR_ICON, `#${pr.number}`, ci?.color ?? style.color, t, () => exec("open", [pr.url]),
+    return this.chip(`pr-${key}-${pr.url}`, PR_ICON, `#${pr.number}`, ci?.color ?? style.color, t, () => openUrl(pr.url),
       `PR #${pr.number} in ${pr.repo}, ${style.word}${ci ? `, ${ci.word}` : ""}. Click to open it on GitHub.`);
   }
 
@@ -1054,7 +1085,7 @@ export default class LinearBoard extends View {
       .border_1().border_color(primary ? t.accent : t.border).hover((s) => s.opacity(0.85))
       .on_click((_e, cx) => onClick(cx)).child(text);
     const related = (r, key) => h_flex().id(`rel-${key}-${r.identifier}`).h(24).px(6).gap(7).items_center().rounded(5).cursor_pointer()
-      .hover((s) => s.bg(t.hover)).on_click(() => exec("open", [r.url]))
+      .hover((s) => s.bg(t.hover)).on_click(() => openUrl(r.url))
       .child(div().flex_none().size(8).rounded_full().bg(r.state?.color ?? t.dim))
       .child(div().flex_none().text_size(10.5).text_color(t.dim).child(r.identifier))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(r.title))
@@ -1080,7 +1111,7 @@ export default class LinearBoard extends View {
           .when(Boolean(issue.parent), (el) => el.child(div().child(`Sub-issue of ${issue.parent?.identifier}`)))
           .children((issue.labels?.nodes ?? []).map((l) => div().px(5).rounded(4).text_size(10.5).bg(tint(l.color, "26", t.raised)).text_color(t.foreground).child(l.name))))
         .child(h_flex().flex_none().mt(10).gap(6).flex_wrap()
-          .child(button("lb-open", "Open in Linear", () => exec("open", [issue.url])))
+          .child(button("lb-open", "Open in Linear", () => openUrl(issue.url)))
           .when(Boolean(issue.branchName), (el) => el.child(button("lb-branch", "Copy branch", () => this.copy(issue.branchName, "Branch copied"))))
           .when(!this.isMine(issue), (el) => el.child(button("lb-take", "Assign to me", (cx) => this.take(issue, data, cx))))
           .when(this.isMine(issue), (el) => el.child(button("lb-release", "Unassign me", (cx) => this.unassign(issue, cx))))
@@ -1100,7 +1131,7 @@ export default class LinearBoard extends View {
           const style = PR_STATUS[pr.status] ?? PR_STATUS.open;
           const ci = pr.ci && pr.status !== "merged" && pr.status !== "closed" ? CI_STYLE[pr.ci] : null;
           return h_flex().id(`lb-pr-${pr.url}`).flex_none().h(26).mt(2).px(4).gap(7).items_center().rounded(5).cursor_pointer().text_size(12)
-            .hover((s) => s.bg(t.hover)).on_click(() => exec("open", [pr.url]))
+            .hover((s) => s.bg(t.hover)).on_click(() => openUrl(pr.url))
             .child(svg(PR_ICON).size(12).text_color(style.color))
             .child(div().flex_none().font_weight(700).text_color(t.foreground).child(`#${pr.number}`))
             .child(div().flex_none().text_color(style.color).child(style.word))

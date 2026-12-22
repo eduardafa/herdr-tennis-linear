@@ -2,6 +2,37 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, CalendarState, TextareaState, Textarea } from "gpui-base";
 import { theme, settings, appHome, readTextFile, writeTextFile, checking, props, layout, run, panes, spaces, focused, exec, notify, setBadge, setShared, shared, nextCommand, openOverlay, closeOverlay } from "herdr";
 
+// Works on macOS and Linux: the Keychain or the Secret Service keyring (secret-tool),
+// open or xdg-open, and pbcopy or wl-copy / xclip / xsel.
+let onMac = null;
+let platformCheck = null;
+const isMac = () => (platformCheck ??= exec("uname", ["-s"])
+  .then((r) => (onMac = r.stdout.trim() === "Darwin"))
+  .catch(() => (onMac = false)));
+const keyStore = () => (onMac ? "Keychain" : "keyring");
+
+async function readKeychain(service) {
+  if (await isMac()) return exec("security", ["find-generic-password", "-s", service, "-w"]);
+  try {
+    return await exec("secret-tool", ["lookup", "service", service]);
+  } catch {
+    return { code: 1, stdout: "", stderr: "secret-tool isn't installed: sudo apt install libsecret-tools" };
+  }
+}
+
+async function openUrl(url) {
+  return exec((await isMac()) ? "open" : "xdg-open", [url]);
+}
+
+const LINUX_COPY = 'if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null; then printf %s "$1" | wl-copy; '
+  + 'elif command -v xclip >/dev/null; then printf %s "$1" | xclip -selection clipboard; '
+  + 'elif command -v xsel >/dev/null; then printf %s "$1" | xsel --clipboard --input; '
+  + 'else echo "No clipboard tool: install wl-clipboard (Wayland) or xclip (X11)" >&2; exit 1; fi';
+
+async function copyText(text) {
+  return exec("sh", ["-c", (await isMac()) ? 'printf %s "$1" | pbcopy' : LINUX_COPY, "sh", text]);
+}
+
 const TAB_BAR_PAD = 12;
 const DRAG_START = 5;
 const CARD_MIN_W = 180;
@@ -193,8 +224,8 @@ const tagName = (raw) => raw.trim().replace(/^#+/, "").toLowerCase().replace(/\s
 const isBuiltIn = (name) => TAGS.some((tag) => tag.name === name);
 
 async function linear(query, variables) {
-  const key = await exec("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]);
-  if (key.code !== 0 || !key.stdout.trim()) throw new Error("No Linear key in the Keychain (the one Order of play uses)");
+  const key = await readKeychain(KEYCHAIN_SERVICE);
+  if (key.code !== 0 || !key.stdout.trim()) throw new Error(`No Linear key in the ${keyStore()} (the one Order of play uses)`);
   const response = await fetch(LINEAR_API, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: key.stdout.trim() },
@@ -736,7 +767,7 @@ export default class PostIts extends View {
       .bg(INK_WASH).hover((s) => s.bg(INK_WASH_HOVER))
       .tooltip(`${issue.title} (${issue.state?.name ?? "unknown"}), click to open in Linear`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [issue.url]); })
+      .on_click((_e, cx) => { cx.stop_propagation(); openUrl(issue.url); })
       .child(svg(LINEAR_ICON).size(10).text_color(LINEAR_PURPLE))
       .child(div().text_size(10).font_weight(700).text_color(note.done ? t.muted : this.paper(note).ink).when(closed, (el) => el.line_through()).child(issue.identifier))
       .child(div().size(6).rounded(3).bg(issue.state?.color ?? t.muted));

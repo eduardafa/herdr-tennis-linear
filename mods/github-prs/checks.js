@@ -2,6 +2,37 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, notify, settings } from "herdr";
 
+// Works on macOS and Linux: the Keychain or the Secret Service keyring (secret-tool),
+// open or xdg-open, and pbcopy or wl-copy / xclip / xsel.
+let onMac = null;
+let platformCheck = null;
+const isMac = () => (platformCheck ??= exec("uname", ["-s"])
+  .then((r) => (onMac = r.stdout.trim() === "Darwin"))
+  .catch(() => (onMac = false)));
+const keyStore = () => (onMac ? "Keychain" : "keyring");
+
+async function readKeychain(service) {
+  if (await isMac()) return exec("security", ["find-generic-password", "-s", service, "-w"]);
+  try {
+    return await exec("secret-tool", ["lookup", "service", service]);
+  } catch {
+    return { code: 1, stdout: "", stderr: "secret-tool isn't installed: sudo apt install libsecret-tools" };
+  }
+}
+
+async function openUrl(url) {
+  return exec((await isMac()) ? "open" : "xdg-open", [url]);
+}
+
+const LINUX_COPY = 'if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null; then printf %s "$1" | wl-copy; '
+  + 'elif command -v xclip >/dev/null; then printf %s "$1" | xclip -selection clipboard; '
+  + 'elif command -v xsel >/dev/null; then printf %s "$1" | xsel --clipboard --input; '
+  + 'else echo "No clipboard tool: install wl-clipboard (Wayland) or xclip (X11)" >&2; exit 1; fi';
+
+async function copyText(text) {
+  return exec("sh", ["-c", (await isMac()) ? 'printf %s "$1" | pbcopy' : LINUX_COPY, "sh", text]);
+}
+
 export const IDLE_MS = 60000;
 export const BUSY_MS = 30000;
 export const POLL_MS = 500;
@@ -293,7 +324,7 @@ export class ChecksPanel {
   }
 
   copy(text, title) {
-    exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", text])
+    copyText(text)
       .then((r) => notify(r.code === 0 ? { title, level: "success", timeout: 3000 } : { title: "Couldn't copy", body: r.stderr.trim(), level: "error" }));
   }
 
@@ -301,7 +332,7 @@ export class ChecksPanel {
     return div().id(id).flex_none().text_size(11).text_color(t.dim).cursor_pointer()
       .hover((s) => s.text_color(t.foreground))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [url]); })
+      .on_click((_e, cx) => { cx.stop_propagation(); openUrl(url); })
       .child(text);
   }
 
@@ -340,7 +371,7 @@ export class ChecksPanel {
         .child(div().text_size(10.5).font_weight(800).text_color(t.dim).child(errors.length ? "BEFORE THE FIRST ERROR" : "END OF THE FAILED STEP"))
         .child(div().flex_1())
         .child(this.button(`copy-log-${job.id}`, "Copy", t, () => this.copy(text, "Log copied")))
-        .child(this.button(`open-job-${job.id}`, "Open job", t, () => exec("open", [job.url]))))
+        .child(this.button(`open-job-${job.id}`, "Open job", t, () => openUrl(job.url))))
       .children(before.map((line, i) => div().id(`log-${job.id}-b${i}`).flex_none().text_color(t.muted).truncate().child(line || " ")))
       .when(errors.length > 0, (el) => el
         .child(div().flex_none().mt(4).text_size(10.5).font_weight(800).text_color(RED).font_family(settings().ui_font ?? "Geist").child(plural(errors.length + more, "ERROR")))

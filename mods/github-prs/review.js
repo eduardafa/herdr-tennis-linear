@@ -4,6 +4,37 @@ import { settings, exec, appHome, notify } from "herdr";
 import { mkdir, readFile, writeFile, readdir } from "fs/promises";
 import { span, fetchSteps, stepsBox } from "./checks.js";
 
+// Works on macOS and Linux: the Keychain or the Secret Service keyring (secret-tool),
+// open or xdg-open, and pbcopy or wl-copy / xclip / xsel.
+let onMac = null;
+let platformCheck = null;
+const isMac = () => (platformCheck ??= exec("uname", ["-s"])
+  .then((r) => (onMac = r.stdout.trim() === "Darwin"))
+  .catch(() => (onMac = false)));
+const keyStore = () => (onMac ? "Keychain" : "keyring");
+
+async function readKeychain(service) {
+  if (await isMac()) return exec("security", ["find-generic-password", "-s", service, "-w"]);
+  try {
+    return await exec("secret-tool", ["lookup", "service", service]);
+  } catch {
+    return { code: 1, stdout: "", stderr: "secret-tool isn't installed: sudo apt install libsecret-tools" };
+  }
+}
+
+async function openUrl(url) {
+  return exec((await isMac()) ? "open" : "xdg-open", [url]);
+}
+
+const LINUX_COPY = 'if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null; then printf %s "$1" | wl-copy; '
+  + 'elif command -v xclip >/dev/null; then printf %s "$1" | xclip -selection clipboard; '
+  + 'elif command -v xsel >/dev/null; then printf %s "$1" | xsel --clipboard --input; '
+  + 'else echo "No clipboard tool: install wl-clipboard (Wayland) or xclip (X11)" >&2; exit 1; fi';
+
+async function copyText(text) {
+  return exec("sh", ["-c", (await isMac()) ? 'printf %s "$1" | pbcopy' : LINUX_COPY, "sh", text]);
+}
+
 const GUIDE_DIR = "review-guides";
 const MODEL = "sonnet";
 const MAX_INPUT = 300000;
@@ -436,7 +467,7 @@ export class ReviewPanel {
         return h_flex().id(`bot-chip-${b.name}`).flex_none().h(22).px(8).gap(6).items_center().rounded(11)
           .bg(`${tint}1f`).border_1().border_color(`${tint}66`)
           .when(Boolean(b.url), (el) => el.cursor_pointer().hover((s) => s.bg(`${tint}33`)).tooltip("Open the check on GitHub")
-            .on_click(() => exec("open", [b.url])))
+            .on_click(() => openUrl(b.url)))
           .child(div().font_weight(700).text_color(color ?? t.muted).child(b.name))
           .child(div().text_color(t.muted).child(b.title || word))
           .when(b.open > 0, (el) => el.child(div().id(`bot-threads-${b.name}`).flex_none().px(6).rounded(8).bg(`${AMBER}33`).font_weight(700).text_color(AMBER)
@@ -1263,7 +1294,7 @@ export class ReviewPanel {
         .child(div().flex_none().text_size(11.5).font_weight(800).text_color(t.accent).child(pr.yours ? "You" : pr.author))
         .child(div().flex_none().text_size(11).text_color(t.dim).child(`opened ${ago(pr.createdAt)}`))
         .child(div().flex_1())
-        .child(this.button("description-github", "Edit on GitHub", t, () => exec("open", [pr.url])))
+        .child(this.button("description-github", "Edit on GitHub", t, () => openUrl(pr.url)))
       )
       .child(div().flex_none().px(14).py(12).w_full().text_size(13).text_color(t.foreground).child(this.richBody(`pr-body-${keyOf(pr)}`, body, t))));
   }
@@ -1439,8 +1470,8 @@ export class ReviewPanel {
       .child(h_flex().gap(8).items_start()
         .child(div().flex_1().min_w(0).text_size(16).font_weight(700).text_color(t.foreground).child(pr.title))
         .when(pr.yours && !closed, (el) => el.child(this.draftButton(pr, t)))
-        .child(this.button("review-github", "Open on GitHub", t, () => exec("open", [pr.url])))
-        .when(linear, (el) => el.child(this.button("review-linear", "Open in Linear", t, () => exec("open", [`https://linear.review/${pr.owner}/${pr.repo}/pull/${pr.number}`]),
+        .child(this.button("review-github", "Open on GitHub", t, () => openUrl(pr.url)))
+        .when(linear, (el) => el.child(this.button("review-linear", "Open in Linear", t, () => openUrl(`https://linear.review/${pr.owner}/${pr.repo}/pull/${pr.number}`),
           { tip: "Opens this PR in Linear Reviews, with Linear's own Guide tab" })))
         .child(div().id("review-close").flex_none().p(5).rounded(5).cursor_pointer().text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("Close").on_click((_e, cx) => onClose(cx))
@@ -1620,7 +1651,7 @@ export class ReviewPanel {
           .when(Boolean(r.job), (row) => row.cursor_pointer().hover((s) => s.border_color(t.accent)).tooltip(shown ? "Hide the steps" : "Show the steps")
             .on_click((_e, cx) => this.toggleRunSteps(pr, r, cx)))
           .when(!r.job && Boolean(r.url), (row) => row.cursor_pointer().hover((s) => s.border_color(t.accent)).tooltip("Open on GitHub")
-            .on_click(() => exec("open", [r.url])))
+            .on_click(() => openUrl(r.url)))
           .when(Boolean(r.job), (row) => row.child(svg(`mods/workspace-chrome/chevron-${shown ? "down" : "right"}.svg`).size(9).text_color(t.dim)))
           .child(div().flex_none().size(8).rounded_full().bg(color))
           .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(r.name))
@@ -1630,7 +1661,7 @@ export class ReviewPanel {
           .when(Boolean(r.job) && Boolean(r.url), (row) => row.child(div().id(`run-open-${g.key}-${i}`).flex_none().px(8).py(2).rounded(5).cursor_pointer()
             .border_1().border_color(t.border).text_size(11).font_weight(600).text_color(t.foreground).hover((s) => s.bg(t.hover)).tooltip("Open on GitHub")
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-            .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [r.url]); })
+            .on_click((_e, cx) => { cx.stop_propagation(); openUrl(r.url); })
             .child("Open"))))
           .when(shown, (col) => col.child(stepsBox(`run-steps-${r.job}`, this.runSteps.get(String(r.job)), now, t)));
         })));

@@ -2,6 +2,37 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { agents, spaces, panes, exec, run, theme, props, openOverlay, closeOverlay, notify, shared, setShared, home, appHome, readTextFile } from "herdr";
 
+// Works on macOS and Linux: the Keychain or the Secret Service keyring (secret-tool),
+// open or xdg-open, and pbcopy or wl-copy / xclip / xsel.
+let onMac = null;
+let platformCheck = null;
+const isMac = () => (platformCheck ??= exec("uname", ["-s"])
+  .then((r) => (onMac = r.stdout.trim() === "Darwin"))
+  .catch(() => (onMac = false)));
+const keyStore = () => (onMac ? "Keychain" : "keyring");
+
+async function readKeychain(service) {
+  if (await isMac()) return exec("security", ["find-generic-password", "-s", service, "-w"]);
+  try {
+    return await exec("secret-tool", ["lookup", "service", service]);
+  } catch {
+    return { code: 1, stdout: "", stderr: "secret-tool isn't installed: sudo apt install libsecret-tools" };
+  }
+}
+
+async function openUrl(url) {
+  return exec((await isMac()) ? "open" : "xdg-open", [url]);
+}
+
+const LINUX_COPY = 'if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null; then printf %s "$1" | wl-copy; '
+  + 'elif command -v xclip >/dev/null; then printf %s "$1" | xclip -selection clipboard; '
+  + 'elif command -v xsel >/dev/null; then printf %s "$1" | xsel --clipboard --input; '
+  + 'else echo "No clipboard tool: install wl-clipboard (Wayland) or xclip (X11)" >&2; exit 1; fi';
+
+async function copyText(text) {
+  return exec("sh", ["-c", (await isMac()) ? 'printf %s "$1" | pbcopy' : LINUX_COPY, "sh", text]);
+}
+
 const KEYCHAIN_SERVICE = "herdr-linear";
 const LINEAR_API = "https://api.linear.app/graphql";
 const REFRESH_MS = 60000;
@@ -55,7 +86,10 @@ const SET_STATE = `mutation($id: String!, $stateId: String!) { issueUpdate(id: $
 const SET_PRIORITY = `mutation($id: String!, $priority: Int!) { issueUpdate(id: $id, input: { priority: $priority }) { success } }`;
 const SET_TITLE = `mutation($id: String!, $title: String!) { issueUpdate(id: $id, input: { title: $title }) { success } }`;
 const ADD_COMMENT = `mutation($issueId: String!, $body: String!) { commentCreate(input: { issueId: $issueId, body: $body }) { success } }`;
-const ADD_KEY_COMMAND = `security add-generic-password -s ${KEYCHAIN_SERVICE} -a linear -w`;
+// The command that stores the Linear key: in the Keychain on macOS, the keyring on Linux.
+const MAC_ADD_KEY = `security add-generic-password -s ${KEYCHAIN_SERVICE} -a linear -w`;
+const LINUX_ADD_KEY = `secret-tool store --label="Herdr Linear" service ${KEYCHAIN_SERVICE} account linear`;
+const addKeyCommand = () => (onMac ? MAC_ADD_KEY : LINUX_ADD_KEY);
 
 class MissingKey extends Error {}
 
@@ -81,8 +115,8 @@ function worktreeOn(listing, branch) {
 }
 
 async function linearKey() {
-  const key = await exec("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]);
-  if (key.code !== 0 || !key.stdout.trim()) throw new MissingKey("No Linear key in the Keychain");
+  const key = await readKeychain(KEYCHAIN_SERVICE);
+  if (key.code !== 0 || !key.stdout.trim()) throw new MissingKey(`No Linear key in the ${keyStore()}`);
   return key.stdout.trim();
 }
 
@@ -314,7 +348,7 @@ export default class LinearCourt extends View {
     const orphan = depth === 0 && Boolean(issue.parent);
     return h_flex().id(`issue-${issue.identifier}`).flex_none().px(8).py(4).gap(9).items_start().rounded(6).cursor_pointer()
       .hover((s) => s.bg(t.hover))
-      .on_click(() => exec("open", [issue.url]))
+      .on_click(() => openUrl(issue.url))
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openMenu(issue); })
       .child(h_flex().id(`issue-agent-${issue.identifier}`).w(14).h(17).flex_none().items_center().justify_center()
         .when(Boolean(agent), (el) => el.child(this.marker(agent, t))
@@ -355,7 +389,7 @@ export default class LinearCourt extends View {
   }
 
   copyBranch(issue) {
-    exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", issue.branchName])
+    copyText(issue.branchName)
       .then((r) => notify(r.code === 0
         ? { title: "Branch copied", body: issue.branchName, level: "success", timeout: 3000 }
         : { title: "Couldn't copy the branch", body: r.stderr.trim(), level: "error" }));
@@ -402,8 +436,8 @@ export default class LinearCourt extends View {
   body(t) {
     if (this.missingKey) {
       return v_flex().px(14).py(10).gap(8).text_size(12).text_color(t.muted)
-        .child(div().child("Add your Linear API key to the Keychain to see your issues. In a terminal, run:"))
-        .child(div().px(8).py(6).rounded(6).bg(t.raised).text_size(11).text_color(t.foreground).child(ADD_KEY_COMMAND))
+        .child(div().child(`Add your Linear API key to the ${keyStore()} to see your issues. In a terminal, run:`))
+        .child(div().px(8).py(6).rounded(6).bg(t.raised).text_size(11).text_color(t.foreground).child(addKeyCommand()))
         .child(div().child("Paste the key when it asks for a password, then click Refresh."));
     }
     if (this.error && !this.issues) {
@@ -545,7 +579,7 @@ export default class LinearCourt extends View {
     const row = (related) => h_flex().id(`menu-family-${related.identifier}`).h(24).px(6).gap(7).items_center().rounded(6).cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .tooltip(related.state?.name ?? "")
-      .on_click(() => { exec("open", [related.url]); closeOverlay(props().overlay); })
+      .on_click(() => { openUrl(related.url); closeOverlay(props().overlay); })
       .child(div().size(8).flex_none().rounded(4).bg(related.state?.color ?? t.muted))
       .child(div().flex_none().text_size(10.5).text_color(t.dim).child(related.identifier))
       .child(div().flex_1().min_w(0).truncate().text_size(12).child(related.title))
@@ -605,7 +639,7 @@ export default class LinearCourt extends View {
       .when(Boolean(this.error), (el) => el.child(div().px(6).pt(6).text_size(11.5).text_color(t.blocked).child(this.error)))
       .child(this.familySections(t))
       .child(div().h(1).mx(6).mt(8).mb(4).bg(t.border))
-      .child(option("menu-open", false, [div().child("Open in Linear")], () => { exec("open", [issue.url]); closeOverlay(props().overlay); }));
+      .child(option("menu-open", false, [div().child("Open in Linear")], () => { openUrl(issue.url); closeOverlay(props().overlay); }));
   }
 
   togglePanel(cx) {

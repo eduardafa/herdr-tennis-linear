@@ -7,6 +7,37 @@ import {
 } from "./checks.js";
 import { ReviewPanel, reviewKey } from "./review.js";
 
+// Works on macOS and Linux: the Keychain or the Secret Service keyring (secret-tool),
+// open or xdg-open, and pbcopy or wl-copy / xclip / xsel.
+let onMac = null;
+let platformCheck = null;
+const isMac = () => (platformCheck ??= exec("uname", ["-s"])
+  .then((r) => (onMac = r.stdout.trim() === "Darwin"))
+  .catch(() => (onMac = false)));
+const keyStore = () => (onMac ? "Keychain" : "keyring");
+
+async function readKeychain(service) {
+  if (await isMac()) return exec("security", ["find-generic-password", "-s", service, "-w"]);
+  try {
+    return await exec("secret-tool", ["lookup", "service", service]);
+  } catch {
+    return { code: 1, stdout: "", stderr: "secret-tool isn't installed: sudo apt install libsecret-tools" };
+  }
+}
+
+async function openUrl(url) {
+  return exec((await isMac()) ? "open" : "xdg-open", [url]);
+}
+
+const LINUX_COPY = 'if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null; then printf %s "$1" | wl-copy; '
+  + 'elif command -v xclip >/dev/null; then printf %s "$1" | xclip -selection clipboard; '
+  + 'elif command -v xsel >/dev/null; then printf %s "$1" | xsel --clipboard --input; '
+  + 'else echo "No clipboard tool: install wl-clipboard (Wayland) or xclip (X11)" >&2; exit 1; fi';
+
+async function copyText(text) {
+  return exec("sh", ["-c", (await isMac()) ? 'printf %s "$1" | pbcopy' : LINUX_COPY, "sh", text]);
+}
+
 const REFRESH_MS = 180000;
 const MENTIONS_MS = 60000;
 const MENTIONS_KEY = "github.mentions";
@@ -180,7 +211,7 @@ const LINEAR_API = "https://api.linear.app/graphql";
 const linearIdOf = (branch) => branch?.match(/(?:^|\/)([a-z][a-z0-9]*-\d+)(?=-|$)/i)?.[1]?.toUpperCase() ?? null;
 
 async function linearIssues(ids) {
-  const key = await exec("security", ["find-generic-password", "-s", "herdr-linear", "-w"]);
+  const key = await readKeychain("herdr-linear");
   if (key.code !== 0 || !key.stdout.trim()) return null;
   const response = await fetch(LINEAR_API, {
     method: "POST",
@@ -373,7 +404,7 @@ export default class GitHub extends View {
   }
 
   openMention(mention, cx) {
-    exec("open", [mention.url]);
+    openUrl(mention.url);
     exec("gh", ["api", "-X", "PATCH", `notifications/threads/${mention.thread}`]);
     setShared(MENTIONS_KEY, (shared(MENTIONS_KEY) ?? []).filter((m) => m.key !== mention.key));
     cx.notify();
@@ -658,7 +689,7 @@ export default class GitHub extends View {
   }
 
   copyBranch(row) {
-    exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", row.branch])
+    copyText(row.branch)
       .then((r) => notify(r.code === 0
         ? { title: "Branch copied", body: row.branch, level: "success", timeout: 3000 }
         : { title: "Couldn't copy the branch", body: r.stderr.trim(), level: "error" }));
@@ -673,7 +704,7 @@ export default class GitHub extends View {
       .hover((s) => s.bg(t.hover))
       .tooltip(`${issue.identifier}: ${issue.title} (${issue.state?.name ?? ""}). Click to open it in Linear.`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [issue.url]); })
+      .on_click((_e, cx) => { cx.stop_propagation(); openUrl(issue.url); })
       .child(div().size(7).rounded_full().bg(color))
       .child(div().text_size(10.5).font_weight(700).text_color(t.foreground).child(issue.identifier))
       .when(!compact, (el) => el.child(div().text_size(10.5).text_color(t.muted).child(issue.state?.name ?? "")));
@@ -703,7 +734,7 @@ export default class GitHub extends View {
       .bg(`${color}26`).text_color(color)
       .when(Boolean(url), (el) => el.cursor_pointer().hover((s) => s.bg(`${color}40`)).tooltip("Open the check on GitHub")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [url]); }))
+        .on_click((_e, cx) => { cx.stop_propagation(); openUrl(url); }))
       .child(text));
   }
 
